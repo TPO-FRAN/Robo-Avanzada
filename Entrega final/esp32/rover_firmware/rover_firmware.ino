@@ -99,14 +99,29 @@ constexpr int8_t   ZONA_MUERTA       = 5;    // |pct| below this stops wheel
 // Cambia HDG_TOLERANCIA_DEG para ajustar fácilmente el umbral de desviación (°)
 // antes de aplicar corrección diferencial (también ajustable en vivo con `H T <deg>`).
 constexpr bool     HDG_DEFAULT_ENABLED = true;   // true = corrección activa al encender
-constexpr float    HDG_TOLERANCIA_DEG  = 1.5f;   // Tolerancia / umbral de corrección en grados (0.0..15.0)
+constexpr float    HDG_TOLERANCIA_DEG  = 2.50f;  // Tolerancia / umbral de corrección en grados (0.0..15.0)
 constexpr uint32_t HDG_LOCK_DELAY_MS   = 100UL;  // Espera inicial (ms) para asentamiento de corriente DC
-constexpr float    HDG_KP              = 1.6f;   // Ganancia proporcional (% diferencial por grado)
-constexpr float    HDG_KI              = 0.40f;  // Ganancia integral (%/(deg*s), compensa asimetría fija)
-constexpr float    HDG_KD              = 0.12f;  // Ganancia derivativa filtrada (amortigua sobrepaso)
+constexpr float    HDG_KP              = 1.80f;  // Ganancia proporcional (% diferencial por grado)
+constexpr float    HDG_KI              = 0.00f;  // Ganancia integral (%/(deg*s), 0 = PD sin sesgo acumulado)
+constexpr float    HDG_KD              = 0.15f;  // Ganancia derivativa filtrada (amortigua sobrepaso)
 constexpr float    HDG_I_MAX           = 18.0f;  // Límite anti-windup del término integral (%)
 constexpr float    HDG_U_MAX           = 35.0f;  // Corrección diferencial máxima |Der - Izq| (%)
 constexpr float    HDG_MAX_ERR_DEG     = 60.0f;  // Tope de error angular procesado por seguridad (°)
+
+// ── Controlador PID de Giro en Lazo Cerrado (TurnPid) & Pruebas ──────────────
+constexpr float    TURN_DEFAULT_KP       = 1.90f;  // Ganancia proporcional de giro (% / deg)
+constexpr float    TURN_DEFAULT_KI       = 0.45f;  // Ganancia integral de giro (% / (deg*s))
+constexpr float    TURN_DEFAULT_KD       = 0.20f;  // Ganancia derivativa filtrada de giro
+constexpr float    TURN_DEFAULT_TOL_DEG  = 2.25f;  // Tolerancia de asentamiento (°; <= 2.5% en 90°)
+constexpr float    TURN_MIN_TOL_DEG      = 2.00f;  // Piso mínimo de tolerancia por ruido GY-511 (°)
+constexpr uint32_t TURN_SETTLE_MS        = 250UL;  // Ventana continua dentro de tolerancia (ms)
+constexpr float    TURN_I_MAX            = 25.0f;  // Límite anti-windup del término integral (%)
+constexpr float    TURN_U_MAX            = 85.0f;  // Salida máxima de giro (%)
+constexpr float    TURN_D_ALPHA          = 0.20f;  // Coeficiente EMA de derivada sobre medición
+
+constexpr uint32_t TEST_OL_MAX_MS        = 4000UL;  // Timeout duro de prueba lazo abierto (ms)
+constexpr uint32_t TEST_TURN_MAX_MS      = 10000UL; // Timeout duro de prueba PID giro (ms)
+constexpr uint32_t TEST_STRAIGHT_MAX_MS  = 12000UL; // Timeout duro de prueba línea recta (ms)
 
 // ── Core 2.x / 3.x LEDC Compatibility Helpers ────────────────────────────────
 static inline void pwmAttach(uint8_t pin, uint32_t freq, uint8_t bits, uint8_t ch) {
@@ -618,6 +633,7 @@ public:
 
   int8_t expectedSign() const { return _turnIsRight ? _cwSign : (int8_t)(-_cwSign); }
   float signedTurnDeg() const { return _turnDeg * (float)expectedSign(); }
+  float cwTurnDeg() const { return _turnDeg * (float)_cwSign; }
   int32_t turnDdeg() const { return (int32_t)lroundf(_turnDeg * 10.0f); }
 
   int16_t progressDdeg() const {
@@ -667,6 +683,7 @@ class HeadingHold {
   float    _integral     = 0.0f;
   float    _prevErrEff   = 0.0f;
   float    _dFilt        = 0.0f;
+  float    _lastOutput   = 0.0f;
   uint32_t _armMs        = 0;
   uint32_t _lastSampleUs = 0;
   uint32_t _lastSeq      = 0;
@@ -740,6 +757,7 @@ public:
     _integral   = 0.0f;
     _prevErrEff = 0.0f;
     _dFilt      = 0.0f;
+    _lastOutput = 0.0f;
   }
 
   void arm(int8_t baseSpd, uint32_t nowMs, const ImuSensor &imuRef) {
@@ -759,6 +777,7 @@ public:
     _integral   = 0.0f;
     _prevErrEff = 0.0f;
     _dFilt      = 0.0f;
+    _lastOutput = 0.0f;
     _armMs      = nowMs;
     _lastSeq    = imuRef.sampleSeq();
   }
@@ -794,6 +813,7 @@ public:
       _integral     = 0.0f;
       _prevErrEff   = 0.0f;
       _dFilt        = 0.0f;
+      _lastOutput   = 0.0f;
       _lastSampleUs = (uint32_t)micros();
       return false;
     }
@@ -824,6 +844,7 @@ public:
       _integral = constrain(_integral + _ki * errEff * dt, -HDG_I_MAX, HDG_I_MAX);
     }
     float u = constrain(_kp * errEff + _integral + _kd * _dFilt, -HDG_U_MAX, HDG_U_MAX);
+    _lastOutput = u;
 
     float halfU = 0.5f * u;
     float lF = (float)_baseSpd - halfU;
@@ -865,6 +886,183 @@ public:
   float kp() const { return _kp; }
   float ki() const { return _ki; }
   float kd() const { return _kd; }
+  float lastOutput() const { return _lastOutput; }
+};
+
+// ── Class 2C: Closed-Loop Turn PID (TurnPid + NVS "turn") ────────────────────
+struct NvsTurnBlob {
+  uint16_t magic;
+  uint8_t  version;
+  uint8_t  reserved;
+  float    kp;
+  float    ki;
+  float    kd;
+  float    tolDeg;
+};
+
+constexpr uint16_t NVS_TURN_MAGIC = 0x5455U;
+constexpr uint8_t  NVS_TURN_VER   = 1U;
+
+class TurnPid {
+  bool     _nvsLoaded     = false;
+  bool     _hasPrev       = false;
+  float    _kp            = TURN_DEFAULT_KP;
+  float    _ki            = TURN_DEFAULT_KI;
+  float    _kd            = TURN_DEFAULT_KD;
+  float    _tolDeg        = TURN_DEFAULT_TOL_DEG;
+  float    _targetDeg     = 0.0f;
+  float    _effTolDeg     = TURN_DEFAULT_TOL_DEG;
+  float    _integral      = 0.0f;
+  float    _prevMeasDeg   = 0.0f;
+  float    _dFilt         = 0.0f;
+  float    _lastOutput    = 0.0f;
+  uint32_t _settleStartMs = 0;
+  uint32_t _lastSampleUs  = 0;
+  uint32_t _lastSeq       = 0;
+
+public:
+  void loadDefaults() {
+    _kp        = TURN_DEFAULT_KP;
+    _ki        = TURN_DEFAULT_KI;
+    _kd        = TURN_DEFAULT_KD;
+    _tolDeg    = constrain(TURN_DEFAULT_TOL_DEG, 0.5f, 10.0f);
+    _nvsLoaded = false;
+  }
+
+  bool loadFromNvs() {
+    loadDefaults();
+    Preferences prefs;
+    if (!prefs.begin("turn", true)) return false;
+    NvsTurnBlob blob{};
+    size_t len = prefs.getBytes("cfg", &blob, sizeof(blob));
+    prefs.end();
+    if (len != sizeof(blob) || blob.magic != NVS_TURN_MAGIC || blob.version != NVS_TURN_VER ||
+        !isfinite(blob.kp) || blob.kp < 0.0f || blob.kp > 20.0f ||
+        !isfinite(blob.ki) || blob.ki < 0.0f || blob.ki > 10.0f ||
+        !isfinite(blob.kd) || blob.kd < 0.0f || blob.kd > 5.0f ||
+        !isfinite(blob.tolDeg) || blob.tolDeg < 0.5f || blob.tolDeg > 10.0f) {
+      return false;
+    }
+    _kp        = blob.kp;
+    _ki        = blob.ki;
+    _kd        = blob.kd;
+    _tolDeg    = blob.tolDeg;
+    _nvsLoaded = true;
+    return true;
+  }
+
+  void saveToNvs() const {
+    NvsTurnBlob blob{};
+    blob.magic    = NVS_TURN_MAGIC;
+    blob.version  = NVS_TURN_VER;
+    blob.reserved = 0U;
+    blob.kp       = _kp;
+    blob.ki       = _ki;
+    blob.kd       = _kd;
+    blob.tolDeg   = _tolDeg;
+    Preferences prefs;
+    if (prefs.begin("turn", false)) {
+      prefs.putBytes("cfg", &blob, sizeof(blob));
+      prefs.end();
+    }
+  }
+
+  void invalidateNvs() {
+    Preferences prefs;
+    if (prefs.begin("turn", false)) {
+      prefs.remove("cfg");
+      prefs.end();
+    }
+    loadDefaults();
+  }
+
+  void init() { loadFromNvs(); }
+
+  void setGains(float kp, float ki, float kd) {
+    _kp       = constrain(kp, 0.0f, 20.0f);
+    _ki       = constrain(ki, 0.0f, 10.0f);
+    _kd       = constrain(kd, 0.0f, 5.0f);
+    _integral = 0.0f;
+    _dFilt    = 0.0f;
+  }
+
+  void setTolerance(float tolDeg) {
+    _tolDeg = constrain(tolDeg, 0.5f, 10.0f);
+  }
+
+  void begin(float targetDeg, const ImuSensor &imuRef, uint32_t nowMs) {
+    (void)nowMs;
+    _targetDeg     = fabsf(targetDeg);
+    _effTolDeg     = fmaxf(TURN_MIN_TOL_DEG, _tolDeg);
+    _integral      = 0.0f;
+    _dFilt         = 0.0f;
+    _prevMeasDeg   = imuRef.signedTurnDeg();
+    _lastOutput    = 0.0f;
+    _settleStartMs = 0;
+    _hasPrev       = false;
+    _lastSampleUs  = (uint32_t)micros();
+    _lastSeq       = imuRef.sampleSeq();
+  }
+
+  int16_t initialCmd() const {
+    float raw = _kp * _targetDeg;
+    return (int16_t)lroundf(constrain(raw, (float)ZONA_MUERTA, TURN_U_MAX));
+  }
+
+  bool update(uint32_t nowMs, const ImuSensor &imuRef, bool isRight, int16_t &outL, int16_t &outR, bool &settled) {
+    uint32_t seq = imuRef.sampleSeq();
+    if (seq == _lastSeq) return false;
+    _lastSeq = seq;
+
+    uint32_t nowUs = (uint32_t)micros();
+    float dt = constrain((float)(nowUs - _lastSampleUs) * 1e-6f, 0.005f, 0.1f);
+    _lastSampleUs = nowUs;
+
+    float meas = imuRef.signedTurnDeg();
+    float err  = _targetDeg - meas;
+
+    if (_hasPrev) {
+      float dMeas = (meas - _prevMeasDeg) / dt;
+      _dFilt += TURN_D_ALPHA * (dMeas - _dFilt);
+    }
+    _prevMeasDeg = meas;
+    _hasPrev     = true;
+
+    if (fabsf(err) <= _effTolDeg) {
+      _lastOutput = 0.0f;
+      outL = 0;
+      outR = 0;
+      if (_settleStartMs == 0) _settleStartMs = nowMs;
+      settled = ((nowMs - _settleStartMs) >= TURN_SETTLE_MS);
+    } else {
+      _settleStartMs = 0;
+      settled        = false;
+      float uUnsat   = _kp * err + _integral - _kd * _dFilt;
+      bool satHi     = (uUnsat >= TURN_U_MAX && err > 0.0f);
+      bool satLo     = (uUnsat <= -TURN_U_MAX && err < 0.0f);
+      if (!satHi && !satLo) {
+        _integral = constrain(_integral + _ki * err * dt, -TURN_I_MAX, TURN_I_MAX);
+      }
+      float u = constrain(_kp * err + _integral - _kd * _dFilt, -TURN_U_MAX, TURN_U_MAX);
+      _lastOutput = u;
+      int16_t cmd = (int16_t)lroundf(u);
+      if (cmd > -ZONA_MUERTA && cmd < ZONA_MUERTA && fabsf(u) >= 1.5f) {
+        cmd = (u > 0.0f) ? ZONA_MUERTA : (int16_t)(-ZONA_MUERTA);
+      }
+      outL = isRight ? cmd : (int16_t)(-cmd);
+      outR = isRight ? (int16_t)(-cmd) : cmd;
+    }
+    return true;
+  }
+
+  float kp() const { return _kp; }
+  float ki() const { return _ki; }
+  float kd() const { return _kd; }
+  float tolDeg() const { return _tolDeg; }
+  float effTolDeg() const { return _effTolDeg; }
+  bool nvsLoaded() const { return _nvsLoaded; }
+  float lastOutput() const { return _lastOutput; }
+  float targetDeg() const { return _targetDeg; }
 };
 
 // ── Class 3: 2x L298N Mini (8-GPIO LEDC) + Direct ESP32 LEDC 2-DOF Arm ───────
@@ -1113,20 +1311,35 @@ public:
 };
 
 // ── Global Hardware Instances & Compact State Machine ────────────────────────
-enum Mode : uint8_t { M_IDLE = 0, M_DRIVE, M_GYRO, M_REV, M_CAL, M_CAL_IMU };
+enum Mode : uint8_t { M_IDLE = 0, M_DRIVE, M_GYRO, M_REV, M_CAL, M_CAL_IMU, M_TEST_OL, M_TEST_STRAIGHT };
 
 static UltrasonicSensor us1(PIN_TRIG1, PIN_ECHO1, &g_ec1);
 static UltrasonicSensor us2(PIN_TRIG2, PIN_ECHO2, &g_ec2);
 static ImuSensor        imu;
 static HeadingHold      hdg;
+static TurnPid          turnPid;
 static Actuators        act;
 
-static Mode     mode        = M_IDLE;
-static uint32_t tUs = 0, tState = 0, tFallback = 0, tMaxTurn = 6000UL;
-static int16_t  tgtTurnDdeg = 0;
-static bool     turnRight   = true, toggleUs = false, obsLatched = false, rxOvf = false;
-static char     rxBuf[64];
-static uint8_t  rxIdx       = 0;
+static Mode     mode          = M_IDLE;
+static uint32_t tUs = 0, tState = 0, tFallback = 0, tMaxTurn = 8000UL;
+static int16_t  tgtTurnDdeg   = 0;
+static bool     turnRight     = true, toggleUs = false, obsLatched = false, rxOvf = false;
+static bool     testCsvActive = false;
+static uint32_t testStartMs   = 0, testDurMs = 0, testLastSeq = 0;
+static float    testOlOut     = 0.0f;
+static char     rxBuf[96];
+static uint8_t  rxIdx         = 0;
+
+static void emitCsvRow(uint32_t relMs, float sp, float yaw, float err, float out, int8_t l, int8_t r) {
+  Serial.print(F("[CSV] "));
+  Serial.print(relMs);   Serial.print(',');
+  Serial.print(sp, 2);   Serial.print(',');
+  Serial.print(yaw, 2);  Serial.print(',');
+  Serial.print(err, 2);  Serial.print(',');
+  Serial.print(out, 2);  Serial.print(',');
+  Serial.print(l);       Serial.print(',');
+  Serial.println(r);
+}
 
 static uint16_t minUsMm() {
   uint16_t a = us1.medianMm(), b = us2.medianMm();
@@ -1143,17 +1356,25 @@ static void startAutoRev(uint16_t mm, bool blockedCmd) {
   Serial.println(mm);
 }
 
-static void startGyroTurn(bool isRight, int16_t absDdeg) {
+static void startGyroTurn(bool isRight, int16_t absDdeg, bool csvMode = false, uint32_t customTimeoutMs = 0) {
   if (!imu.ok()) imu.init(false);
   hdg.disarm();
   turnRight   = isRight;
   tgtTurnDdeg = absDdeg;
   tFallback   = constrain(((uint32_t)tgtTurnDdeg * 220UL) / 90UL, 150UL, 15000UL);
-  tMaxTurn    = constrain(tFallback + 3000UL, 6000UL, 18000UL);
+  tMaxTurn    = (customTimeoutMs > 0)
+                  ? constrain(customTimeoutMs, 1000UL, TEST_TURN_MAX_MS)
+                  : constrain(tFallback + 5500UL, 8000UL, 18000UL);
   imu.resetTurn(turnRight);
-  act.setWheels(turnRight ? TURN_MAX_SPD : -TURN_MAX_SPD, turnRight ? -TURN_MAX_SPD : TURN_MAX_SPD);
-  tState = millis();
-  mode   = M_GYRO;
+  uint32_t now = millis();
+  turnPid.begin((float)tgtTurnDdeg / 10.0f, imu, now);
+  int16_t initSpd = imu.ok() ? turnPid.initialCmd() : (int16_t)TURN_MAX_SPD;
+  act.setWheels(turnRight ? initSpd : (int16_t)(-initSpd), turnRight ? (int16_t)(-initSpd) : initSpd);
+  tState        = now;
+  mode          = M_GYRO;
+  testCsvActive = csvMode;
+  testStartMs   = now;
+  testLastSeq   = imu.sampleSeq();
   Serial.print(F("[ACK] G|"));
   Serial.print(turnRight ? 'R' : 'L');
   Serial.print('|');
@@ -1217,8 +1438,165 @@ static void handleOpcode(const char* cmd) {
   while (*cmd == ' ') cmd++;
   if (*cmd == '\0') return;
 
+  // ── Tuning & Plant-Identification Commands (UART / tuner.py) ─────────────
+  if (strcasecmp(cmd, "GET_PID") == 0) {
+    Serial.print(F("[PID] turn_kp="));    Serial.print(turnPid.kp(), 3);
+    Serial.print(F(",turn_ki="));         Serial.print(turnPid.ki(), 3);
+    Serial.print(F(",turn_kd="));         Serial.print(turnPid.kd(), 3);
+    Serial.print(F(",turn_tol="));        Serial.print(turnPid.tolDeg(), 2);
+    Serial.print(F(",turn_nvs="));        Serial.print(turnPid.nvsLoaded() ? 1 : 0);
+    Serial.print(F("|hdg_en="));          Serial.print(hdg.enabled() ? 1 : 0);
+    Serial.print(F(",hdg_kp="));          Serial.print(hdg.kp(), 3);
+    Serial.print(F(",hdg_ki="));          Serial.print(hdg.ki(), 3);
+    Serial.print(F(",hdg_kd="));          Serial.print(hdg.kd(), 3);
+    Serial.print(F(",hdg_tol="));         Serial.print(hdg.tolDeg(), 2);
+    Serial.print(F(",hdg_nvs="));         Serial.println(hdg.nvsLoaded() ? 1 : 0);
+    return;
+  }
+
+  if (strncasecmp(cmd, "SET_TURN", 8) == 0 && (cmd[8] == ' ' || cmd[8] == '\0')) {
+    float v[4];
+    uint8_t n = parseFloats(cmd + 8, v, 4);
+    if ((n == 3 || n == 4) &&
+        v[0] >= 0.0f && v[0] <= 20.0f &&
+        v[1] >= 0.0f && v[1] <= 10.0f &&
+        v[2] >= 0.0f && v[2] <= 5.0f &&
+        (n == 3 || (v[3] >= 0.5f && v[3] <= 10.0f))) {
+      turnPid.setGains(v[0], v[1], v[2]);
+      if (n == 4) turnPid.setTolerance(v[3]);
+      Serial.print(F("[ACK] SET_TURN|"));
+      Serial.print(turnPid.kp(), 3); Serial.print('|');
+      Serial.print(turnPid.ki(), 3); Serial.print('|');
+      Serial.print(turnPid.kd(), 3); Serial.print('|');
+      Serial.println(turnPid.tolDeg(), 2);
+    } else {
+      Serial.println(F("[ERROR] SET_TURN <kp> <ki> <kd> [tolDeg]"));
+    }
+    return;
+  }
+
+  if (strncasecmp(cmd, "SET_STRAIGHT", 12) == 0 && (cmd[12] == ' ' || cmd[12] == '\0')) {
+    float v[4];
+    uint8_t n = parseFloats(cmd + 12, v, 4);
+    if ((n == 3 || n == 4) &&
+        v[0] >= 0.0f && v[0] <= 20.0f &&
+        v[1] >= 0.0f && v[1] <= 10.0f &&
+        v[2] >= 0.0f && v[2] <= 5.0f &&
+        (n == 3 || (v[3] >= 0.0f && v[3] <= 15.0f))) {
+      hdg.setGains(v[0], v[1], v[2]);
+      if (n == 4) hdg.setTolerance(v[3]);
+      Serial.print(F("[ACK] SET_STRAIGHT|"));
+      Serial.print(hdg.kp(), 3); Serial.print('|');
+      Serial.print(hdg.ki(), 3); Serial.print('|');
+      Serial.print(hdg.kd(), 3); Serial.print('|');
+      Serial.println(hdg.tolDeg(), 2);
+    } else {
+      Serial.println(F("[ERROR] SET_STRAIGHT <kp> <ki> <kd> [tolDeg]"));
+    }
+    return;
+  }
+
+  if (strcasecmp(cmd, "SAVE_PID") == 0) {
+    turnPid.saveToNvs();
+    hdg.saveToNvs();
+    Serial.println(F("[ACK] SAVE_PID"));
+    return;
+  }
+
+  if (strcasecmp(cmd, "RESET_PID") == 0) {
+    turnPid.invalidateNvs();
+    hdg.invalidateNvs();
+    Serial.println(F("[ACK] RESET_PID"));
+    return;
+  }
+
+  if (strncasecmp(cmd, "TEST_OL", 7) == 0 && (cmd[7] == ' ' || cmd[7] == '\0')) {
+    int16_t v[3];
+    if (parseInts(cmd + 7, v, 3) == 3 &&
+        v[0] >= -100 && v[0] <= 100 &&
+        v[1] >= -100 && v[1] <= 100 &&
+        v[2] >= 200 && v[2] <= (int16_t)TEST_OL_MAX_MS) {
+      imu.abortCalibration();
+      hdg.disarm();
+      if ((v[0] >= ZONA_MUERTA && v[1] >= 0) || (v[1] >= ZONA_MUERTA && v[0] >= 0)) {
+        uint16_t mm = minUsMm();
+        if (mm > 10 && mm < OBS_TRIG_MM) {
+          testCsvActive = false;
+          Serial.println(F("[TEST_DONE] OL|OBS|0"));
+          startAutoRev(mm, true);
+          return;
+        }
+        obsLatched = false;
+      }
+      imu.resetTurn(true);
+      act.setWheels(v[0], v[1]);
+      uint32_t now  = millis();
+      mode          = M_TEST_OL;
+      testCsvActive = true;
+      testStartMs   = now;
+      testDurMs     = (uint32_t)v[2];
+      testOlOut     = 0.5f * (float)(v[0] - v[1]);
+      testLastSeq   = imu.sampleSeq();
+      Serial.print(F("[ACK] TEST_OL|")); Serial.print(v[0]); Serial.print('|');
+      Serial.print(v[1]); Serial.print('|'); Serial.println(v[2]);
+    } else {
+      Serial.println(F("[ERROR] TEST_OL <l> <r> <200-4000ms>"));
+    }
+    return;
+  }
+
+  if (strncasecmp(cmd, "TEST_TURN", 9) == 0 && (cmd[9] == ' ' || cmd[9] == '\0')) {
+    float v[2];
+    uint8_t n = parseFloats(cmd + 9, v, 2);
+    if ((n == 1 || n == 2) && fabsf(v[0]) >= 5.0f && fabsf(v[0]) <= 360.0f) {
+      uint32_t tout = (n == 2)
+                        ? (uint32_t)constrain(lroundf(v[1]), 1000L, (long)TEST_TURN_MAX_MS)
+                        : 8000UL;
+      imu.abortCalibration();
+      startGyroTurn(v[0] > 0.0f, (int16_t)lroundf(fabsf(v[0]) * 10.0f), true, tout);
+    } else {
+      Serial.println(F("[ERROR] TEST_TURN <deg> [timeout_ms]"));
+    }
+    return;
+  }
+
+  if (strncasecmp(cmd, "TEST_STRAIGHT", 13) == 0 && (cmd[13] == ' ' || cmd[13] == '\0')) {
+    int16_t v[2];
+    uint8_t n = parseInts(cmd + 13, v, 2);
+    if ((n == 1 || n == 2) && abs(v[0]) >= 10 && abs(v[0]) <= 100) {
+      uint32_t dur = (n == 2)
+                       ? (uint32_t)constrain((long)v[1], 500L, (long)TEST_STRAIGHT_MAX_MS)
+                       : 4000UL;
+      imu.abortCalibration();
+      if (v[0] > 0) {
+        uint16_t mm = minUsMm();
+        if (mm > 10 && mm < OBS_TRIG_MM) {
+          testCsvActive = false;
+          Serial.println(F("[TEST_DONE] STRAIGHT|OBS|0"));
+          startAutoRev(mm, true);
+          return;
+        }
+        obsLatched = false;
+      }
+      act.setWheels(v[0], v[0]);
+      uint32_t now = millis();
+      hdg.setEnabled(true);
+      hdg.arm(act.left(), now, imu);
+      mode          = M_TEST_STRAIGHT;
+      testCsvActive = true;
+      testStartMs   = now;
+      testDurMs     = dur;
+      testLastSeq   = imu.sampleSeq();
+      Serial.print(F("[ACK] TEST_STRAIGHT|")); Serial.print(v[0]); Serial.print('|'); Serial.println(dur);
+    } else {
+      Serial.println(F("[ERROR] TEST_STRAIGHT <spd> [500-12000ms]"));
+    }
+    return;
+  }
+
   // ── Spanish Direct Commands (UART / Serial Monitor) ───────────────────────
   if (strncasecmp(cmd, "ADELANTE", 8) == 0 && (cmd[8] == ' ' || cmd[8] == '\0')) {
+    testCsvActive = false;
     const char* p = cmd + 8;
     while (*p == ' ') p++;
     int16_t spd = 50;
@@ -1323,6 +1701,10 @@ static void handleOpcode(const char* cmd) {
     hdg.disarm();
     act.stopAll();
     mode = M_IDLE;
+    if (testCsvActive) {
+      testCsvActive = false;
+      Serial.println(F("[TEST_DONE] ABORT"));
+    }
     Serial.println(F("[ACK] X"));
     return;
   }
@@ -1358,6 +1740,10 @@ static void handleOpcode(const char* cmd) {
       hdg.disarm();
       act.stopAll();
       mode = M_IDLE;
+      if (testCsvActive) {
+        testCsvActive = false;
+        Serial.println(F("[TEST_DONE] ABORT"));
+      }
       Serial.println(F("[ACK] X"));
       break;
     }
@@ -1574,6 +1960,10 @@ static void handleOpcode(const char* cmd) {
         hdg.disarm();
         act.stopAll();
         mode = M_IDLE;
+        if (testCsvActive) {
+          testCsvActive = false;
+          Serial.println(F("[TEST_DONE] ABORT"));
+        }
         Serial.println(F("[ACK] X"));
       } else Serial.println(F("[ERROR] OP"));
       break;
@@ -1593,7 +1983,12 @@ void setup() {
   us1.init();
   us2.init();
   imu.init(true);
+  if (!imu.ok()) {
+    delay(30);
+    imu.init(false);
+  }
   hdg.init();
+  turnPid.init();
 
   // Pre-fill the 5-sample median FIFO of both HC-SR04 sensors
   for (uint8_t i = 0; i < 5; i++) {
@@ -1614,7 +2009,7 @@ void loop() {
   act.update(now);
   imu.update();
 
-  if (mode == M_DRIVE && hdg.active()) {
+  if ((mode == M_DRIVE || mode == M_TEST_STRAIGHT) && hdg.active()) {
     if (!imu.ok()) {
       int8_t base = hdg.baseSpd();
       hdg.disarm();
@@ -1627,21 +2022,67 @@ void loop() {
         }
       }
     }
+  }
+
+  if (mode == M_TEST_STRAIGHT) {
+    uint32_t seq = imu.sampleSeq();
+    if (seq != testLastSeq) {
+      testLastSeq = seq;
+      float yawErr = hdg.locked() ? hdg.lastErrDeg() : 0.0f;
+      emitCsvRow(now - testStartMs, 0.0f, yawErr, -yawErr, hdg.lastOutput(), act.left(), act.right());
+    }
+    if ((now - testStartMs) >= testDurMs) {
+      hdg.disarm();
+      act.brakeStop();
+      mode          = M_IDLE;
+      testCsvActive = false;
+      Serial.print(F("[TEST_DONE] STRAIGHT|OK|"));
+      Serial.println(now - testStartMs);
+    }
+  } else if (mode == M_TEST_OL) {
+    uint32_t seq = imu.sampleSeq();
+    if (seq != testLastSeq) {
+      testLastSeq = seq;
+      emitCsvRow(now - testStartMs, 0.0f, imu.cwTurnDeg(), 0.0f, testOlOut, act.left(), act.right());
+    }
+    if ((now - testStartMs) >= testDurMs) {
+      act.brakeStop();
+      mode          = M_IDLE;
+      testCsvActive = false;
+      Serial.print(F("[TEST_DONE] OL|OK|"));
+      Serial.println(now - testStartMs);
+    }
   } else if (mode == M_GYRO) {
     int16_t turned = imu.progressDdeg();
-    bool done = imu.ok() ? (turned >= tgtTurnDdeg) : ((now - tState) >= tFallback);
-    if (done || ((now - tState) >= tMaxTurn)) {
+    bool settled   = false;
+    if (imu.ok()) {
+      int16_t corrL = 0, corrR = 0;
+      if (turnPid.update(now, imu, turnRight, corrL, corrR, settled)) {
+        if (corrL != act.left() || corrR != act.right()) {
+          act.setWheels(corrL, corrR);
+        }
+        if (testCsvActive) {
+          float sp  = turnPid.targetDeg();
+          float yaw = imu.signedTurnDeg();
+          emitCsvRow(now - testStartMs, sp, yaw, sp - yaw, turnPid.lastOutput(), act.left(), act.right());
+        }
+      }
+    }
+    bool goalReached = imu.ok() ? settled : ((now - tState) >= tFallback);
+    bool timedOut    = !goalReached && ((now - tState) >= tMaxTurn);
+    if (goalReached || timedOut) {
       act.brakeStop();
       mode = M_IDLE;
       Serial.print(F("[EVENT] TD|"));
       Serial.print(turnRight ? 'R' : 'L');
       Serial.print('|');
       Serial.println(imu.ok() ? turned : tgtTurnDdeg);
-    } else if (imu.ok() && (tgtTurnDdeg - turned < TURN_SLOW_DDEG)) {
-      int16_t rem = tgtTurnDdeg - turned;
-      if (rem < 0) rem = 0;
-      int16_t spd = TURN_MIN_SPD + (int16_t)(((int32_t)(TURN_MAX_SPD - TURN_MIN_SPD) * rem) / TURN_SLOW_DDEG);
-      act.setWheels(turnRight ? spd : -spd, turnRight ? -spd : spd);
+      if (testCsvActive) {
+        testCsvActive = false;
+        Serial.print(F("[TEST_DONE] TURN|"));
+        Serial.print(timedOut ? F("TIMEOUT|") : F("OK|"));
+        Serial.println(now - testStartMs);
+      }
     }
   } else if (mode == M_CAL_IMU) {
     if (imu.calReady(now) || ((now - tState) >= 4000UL)) {
@@ -1671,9 +2112,18 @@ void loop() {
 
   if (newUs) {
     uint16_t mm = minUsMm();
-    if (mode == M_IDLE || (mode == M_DRIVE && act.movingFwd())) {
-      if (mm > 10 && mm < OBS_TRIG_MM && !obsLatched) startAutoRev(mm, false);
-      else if (mm >= OBS_CLEAR_MM) obsLatched = false;
+    if (mode == M_IDLE || ((mode == M_DRIVE || mode == M_TEST_STRAIGHT || mode == M_TEST_OL) && act.movingFwd())) {
+      if (mm > 10 && mm < OBS_TRIG_MM && !obsLatched) {
+        if (testCsvActive) {
+          testCsvActive = false;
+          Serial.print(F("[TEST_DONE] "));
+          Serial.print((mode == M_TEST_STRAIGHT) ? F("STRAIGHT|OBS|") : F("OL|OBS|"));
+          Serial.println(now - testStartMs);
+        }
+        startAutoRev(mm, false);
+      } else if (mm >= OBS_CLEAR_MM) {
+        obsLatched = false;
+      }
     } else if (mm >= OBS_CLEAR_MM && mode != M_REV) {
       obsLatched = false;
     }
