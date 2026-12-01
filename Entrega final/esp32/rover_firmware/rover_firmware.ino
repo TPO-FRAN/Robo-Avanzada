@@ -10,7 +10,7 @@
         * L298N Mini Right - RR (3): IN3=GPIO 19 (ch 6), IN4=GPIO 18 (ch 7) [inverted=1]
     - 2-DOF Robotic Arm (2x Standard MG996R Servos directly on ESP32 LEDC @ 50 Hz, 14-bit):
         * Arm Base  : GPIO 23 (LEDC ch 8, LS timer group)
-        * Arm Elbow : GPIO 13 (LEDC ch 9, LS timer group)
+        * Arm Elbow : GPIO 5 (LEDC ch 9, LS timer group)
         * Note: Power servo V+ (5-6V) from external battery supply with common GND (NOT ESP32 3.3V/5V).
     - GY-511 (LSM303DLHC 2D Magnetometer @ 0x1E) on dedicated Hardware I2C (400 kHz):
         * SDA = GPIO 21, SCL = GPIO 22, VCC = 3.3V, GND = GND
@@ -63,7 +63,7 @@ constexpr uint8_t PIN_FR_A   = 32, PIN_FR_B = 33; // L298N Mini Right - FR (ch 4
 constexpr uint8_t PIN_RR_A   = 19, PIN_RR_B = 18; // L298N Mini Right - RR (ch 6, 7)
 
 constexpr uint8_t PIN_ARM_B  = 23; // Direct ESP32 LEDC ch 8 (Arm Base, 50 Hz)
-constexpr uint8_t PIN_ARM_E  = 13; // Direct ESP32 LEDC ch 9 (Arm Elbow, 50 Hz)
+constexpr uint8_t PIN_ARM_E  = 5; // Direct ESP32 LEDC ch 9 (Arm Elbow, 50 Hz)
 
 constexpr uint8_t PIN_I2C_SDA = 21;
 constexpr uint8_t PIN_I2C_SCL = 22;
