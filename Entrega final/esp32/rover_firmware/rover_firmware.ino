@@ -10,13 +10,16 @@
         * L298N Mini Right - RR (3): IN3=GPIO 19 (ch 6), IN4=GPIO 18 (ch 7) [inverted=1]
     - 2-DOF Robotic Arm (2x Standard MG996R Servos directly on ESP32 LEDC @ 50 Hz, 14-bit):
         * Arm Base  : GPIO 23 (LEDC ch 8, LS timer group)
-        * Arm Elbow : GPIO 13 (LEDC ch 9, LS timer group)
+        * Arm Elbow : GPIO 5 (LEDC ch 9, LS timer group)
         * Note: Power servo V+ (5-6V) from external battery supply with common GND (NOT ESP32 3.3V/5V).
     - GY-511 (LSM303DLHC 2D Magnetometer @ 0x1E) on dedicated Hardware I2C (400 kHz):
         * SDA = GPIO 21, SCL = GPIO 22, VCC = 3.3V, GND = GND
     - 2x HC-SR04 Ultrasonic Sensors (IRAM_ATTR GPIO interrupts, N=5 median FIFO):
         * US1 : TRIG1 = GPIO 4,  ECHO1 = GPIO 34 (input-only; requires 5V->3.3V divider)
         * US2 : TRIG2 = GPIO 2,  ECHO2 = GPIO 35 (input-only; requires 5V->3.3V divider)
+    - LDR y temperatura
+        * LDR = 13
+        * Temp = 12
 
   UART & Serial Commands (115200 baud, Spanish or Compact Opcodes):
     - ADELANTE [vel]        / W <l> <r>   : Forward / differential speed (-100..100 %)
@@ -60,7 +63,7 @@ constexpr uint8_t PIN_FR_A   = 32, PIN_FR_B = 33; // L298N Mini Right - FR (ch 4
 constexpr uint8_t PIN_RR_A   = 19, PIN_RR_B = 18; // L298N Mini Right - RR (ch 6, 7)
 
 constexpr uint8_t PIN_ARM_B  = 23; // Direct ESP32 LEDC ch 8 (Arm Base, 50 Hz)
-constexpr uint8_t PIN_ARM_E  = 13; // Direct ESP32 LEDC ch 9 (Arm Elbow, 50 Hz)
+constexpr uint8_t PIN_ARM_E  = 5; // Direct ESP32 LEDC ch 9 (Arm Elbow, 50 Hz)
 
 constexpr uint8_t PIN_I2C_SDA = 21;
 constexpr uint8_t PIN_I2C_SCL = 22;
@@ -87,8 +90,8 @@ constexpr uint8_t  W_FL = 0, W_RL = 1, W_FR = 2, W_RR = 3;
 constexpr uint8_t  ARM_B_HOME        = 90,   ARM_E_HOME = 25;
 constexpr int16_t  ARM_MIN_US        = 544,  ARM_MAX_US = 2400;
 constexpr uint16_t US_TIMEOUT_US     = 15000U;
-constexpr uint16_t OBS_TRIG_MM       = 200U; // 20.0 cm
-constexpr uint16_t OBS_CLEAR_MM      = 250U; // 25.0 cm
+constexpr uint16_t OBS_TRIG_MM       = 130U; // 13.0 cm
+constexpr uint16_t OBS_CLEAR_MM      = 170U; // 17.0 cm
 constexpr uint8_t  TURN_MAX_SPD      = 85,   TURN_MIN_SPD = 30;
 constexpr uint8_t  TURN_CAL_SPD      = 60;
 constexpr int16_t  TURN_SLOW_DDEG    = 250;  // Linear ramp in last 25.0 deg
