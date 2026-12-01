@@ -1,0 +1,1 @@
+"""Pruebas offline: no abren cámara ni conexión UART."""

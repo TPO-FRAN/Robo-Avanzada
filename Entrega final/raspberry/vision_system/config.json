@@ -1,0 +1,33 @@
+{
+  "camera": {
+    "type": "unset",
+    "usb": "/dev/v4l/by-id/REEMPLAZAR-CAMARA-MOVIL",
+    "csi": 1,
+    "width": 640,
+    "height": 480
+  },
+  "segmentation": {
+    "hsv_min": [5, 100, 100],
+    "hsv_max": [26, 255, 255],
+    "min_area_px2": 600,
+    "max_area_ratio": 0.75
+  },
+  "adjust": {
+    "enabled": false,
+    "jacobian_px_per_degree": null,
+    "servo_limits": [[0, 180], [0, 180]],
+    "tolerance_x_px": 20,
+    "tolerance_y_px": 20,
+    "stable_frames": 10,
+    "timeout_s": 15,
+    "settle_s": 0.30,
+    "max_servo_step_deg": 2.0,
+    "gain": 0.45,
+    "max_target_jump_px": 100
+  },
+  "capture": {
+    "jpeg_quality": 95,
+    "max_frame_age_s": 0.7,
+    "require_trained_classifier": true
+  }
+}
