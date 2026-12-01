@@ -17,6 +17,9 @@
     - 2x HC-SR04 Ultrasonic Sensors (IRAM_ATTR GPIO interrupts, N=5 median FIFO):
         * US1 : TRIG1 = GPIO 4,  ECHO1 = GPIO 34 (input-only; requires 5V->3.3V divider)
         * US2 : TRIG2 = GPIO 2,  ECHO2 = GPIO 35 (input-only; requires 5V->3.3V divider)
+    - LDR y temperatura
+        * LDR = 13
+        * Temp = 12
 
   UART & Serial Commands (115200 baud, Spanish or Compact Opcodes):
     - ADELANTE [vel]        / W <l> <r>   : Forward / differential speed (-100..100 %)
