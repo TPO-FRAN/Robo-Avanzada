@@ -11,6 +11,9 @@ Architecture (Raspberry Pi 5 <-> ESP32 DevKit):
       * A <b> <e>   : 2-DOF robotic arm target angles (0..180°, direct ESP32 LEDC PWM)
       * X           : Emergency STOP (active brake + stops wheels + freezes arm)
       * ?           : Query STATUS telemetry (mm & 0.1° integers)
+  - Exposes direct differential speed (`set_wheel_speeds`), `emergency_stop`, and an internal
+    hardware-event listener (`set_hardware_event_listener`) for the autonomous A* navigator
+    without altering manual command semantics or Spanish feedback.
 """
 import math
 import queue
@@ -319,6 +322,7 @@ class RoverController:
         async_message_callback: Callable[[str], None] | None = None,
     ):
         self._async_callback = async_message_callback
+        self._hw_event_listener: Callable[[str, list[str]], None] | None = None
         self._arduino = ArduinoSerialInterface(
             preferred_port=serial_port,
             baud=baud,
@@ -326,7 +330,22 @@ class RoverController:
         )
 
     def set_async_callback(self, callback: Callable[[str], None]):
+        """Configura el callback de notificaciones asíncronas en español hacia UDP."""
         self._async_callback = callback
+
+    def set_hardware_event_listener(self, callback: Callable[[str, list[str]], None] | None):
+        """Registra un listener interno para eventos crudos de ESP32 (`OBS`, `CLR`, `TD`) usado en modo AUTO."""
+        self._hw_event_listener = callback
+
+    def set_wheel_speeds(self, left_pct: int, right_pct: int) -> str:
+        """Envía directamente velocidades diferenciales `W <l> <r>` (-100..100%) para control en lazo cerrado AUTO."""
+        l_clamped = max(-100, min(100, int(round(left_pct))))
+        r_clamped = max(-100, min(100, int(round(right_pct))))
+        return self._arduino.send_opcode(f"W {l_clamped} {r_clamped}")
+
+    def emergency_stop(self) -> str:
+        """Envía paro de emergencia directo `X` sobre UART de forma sincronizada."""
+        return self._arduino.send_opcode("X")
 
     def start(self) -> bool:
         return self._arduino.connect()
@@ -598,6 +617,12 @@ class RoverController:
         body = event_line.replace("[EVENT]", "", 1).strip()
         parts = body.split("|")
         tag = parts[0]
+
+        if self._hw_event_listener is not None:
+            try:
+                self._hw_event_listener(tag, parts)
+            except Exception as e:
+                print(f"[EVENT LISTENER ERR] {e}")
 
         spanish_msg = body
         if tag == "TD" and len(parts) >= 3:

@@ -87,8 +87,8 @@ constexpr uint8_t  W_FL = 0, W_RL = 1, W_FR = 2, W_RR = 3;
 constexpr uint8_t  ARM_B_HOME        = 90,   ARM_E_HOME = 25;
 constexpr int16_t  ARM_MIN_US        = 544,  ARM_MAX_US = 2400;
 constexpr uint16_t US_TIMEOUT_US     = 15000U;
-constexpr uint16_t OBS_TRIG_MM       = 200U; // 20.0 cm
-constexpr uint16_t OBS_CLEAR_MM      = 250U; // 25.0 cm
+constexpr uint16_t OBS_TRIG_MM       = 130U; // 13.0 cm
+constexpr uint16_t OBS_CLEAR_MM      = 170U; // 17.0 cm
 constexpr uint8_t  TURN_MAX_SPD      = 85,   TURN_MIN_SPD = 30;
 constexpr uint8_t  TURN_CAL_SPD      = 60;
 constexpr int16_t  TURN_SLOW_DDEG    = 250;  // Linear ramp in last 25.0 deg

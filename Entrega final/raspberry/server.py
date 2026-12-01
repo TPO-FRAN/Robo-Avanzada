@@ -1,25 +1,41 @@
 #!/usr/bin/env python3
 """
-raspberry/server.py — Object-Oriented Two-Thread UDP Server for Rover Control (Entrega Final).
+raspberry/server.py — Servidor Multi-Hilo UDP + TCP Cámara para Control del Rover (Entrega Final).
 
-Architecture modeled after UA34 - Robot Perception:
-  - Thread-1 (WiFiListener)      : Receives UDP commands from Laptop Client with emergency
-                                   STOP queue preemption.
-  - Thread-2 (CommandDispatcher) : Dispatches commands to RoverController (control.py)
-                                   and returns natural-language Spanish responses via UDP.
-  - Async Event Push             : Immediately forwards asynchronous IMU & Ultrasonic
-                                   events from RoverController to the connected Laptop client.
+Arquitectura de comunicación y control:
+  - Thread-1 (WiFiListener)      : Recibe comandos UDP del Cliente 1 (Laptop Control, puerto 2222)
+                                   con preempción prioritaria para ALTO/STOP y retorno a MANU.
+  - Thread-2 (CommandDispatcher) : Despacha comandos manuales hacia RoverController (control.py),
+                                   gestiona el cambio de modo MANU (default) <-> AUTO y responde por UDP.
+  - Thread-3 (CameraTCPListener) : Basado en Pruebas.py; escucha por TCP (puerto 6000) la conexión
+                                   del Cliente 2 (CamaraBueno.py) recibiendo pose ArUco e imagen en JSON.
+  - Thread-4 (AutonomousNavigator): Ejecutado bajo demanda en modo AUTO usando A* (navigation.py).
+  - Async Event Push             : Reenvía eventos asíncronos de IMU, Ultrasónicos y Navegación AUTO
+                                   al Cliente 1 vía UDP.
 """
+import json
 import os
 import queue
 import socket
 import threading
+import time
 
 from control import RoverController, SERIAL_PORT, BAUD_RATE
+from navigation import AStarPlanner, AutonomousNavigator
 
-UDP_IP   = "0.0.0.0"
-UDP_PORT = 2222
-BUF_SIZE = 2048
+UDP_IP          = "0.0.0.0"
+UDP_PORT        = 2222
+CAMERA_TCP_PORT = 6000
+BUF_SIZE        = 2048
+CAM_BUF_SIZE    = 65536
+
+# Comandos de tracción manual bloqueados mientras el modo AUTO está activo
+_MANUAL_DRIVE_VERBS = frozenset({
+    "ADELANTE", "FORWARD", "FWD", "AVANZAR", "MOVE-FORWARD", "MOVE",
+    "ATRAS", "BACKWARD", "BWD", "RETROCEDER", "MOVE-BACKWARD",
+    "GIRARD", "GIRARI", "TURN-RIGHT", "TURN-LEFT", "RIGHT", "LEFT", "TURN", "GIRAR",
+    "GIROD", "GIROI",
+})
 
 
 def _disable_windows_udp_connreset(sock: socket.socket):
@@ -33,17 +49,24 @@ def _disable_windows_udp_connreset(sock: socket.socket):
 
 class UDPRoverServer:
     """
-    Two-thread UDP server coordinating WiFi UDP reception and UART RoverController execution.
+    Servidor híbrido UDP/TCP de la Raspberry Pi 5:
+      - Coordina comandos manuales UDP (`WiFiListener` + `CommandDispatcher`).
+      - Recibe telemetría visual TCP de `CamaraBueno.py` (`CameraTCPListener` en puerto 6000).
+      - Orquesta el modo `MANU` (por defecto) y el modo autónomo `AUTO` con `AutonomousNavigator`.
     """
     def __init__(
         self,
         controller: RoverController,
         udp_ip: str = UDP_IP,
         udp_port: int = UDP_PORT,
+        camera_port: int = CAMERA_TCP_PORT,
+        planner: AStarPlanner | None = None,
     ):
-        self.controller = controller
-        self.udp_ip     = udp_ip
-        self.udp_port   = udp_port
+        """Inicializa sockets UDP/TCP, estado de cámara, modo MANU por defecto e hilos trabajadores."""
+        self.controller  = controller
+        self.udp_ip      = udp_ip
+        self.udp_port    = udp_port
+        self.camera_port = camera_port
 
         self._q: queue.Queue[tuple[str, tuple[str, int]]] = queue.Queue()
         self._stop = threading.Event()
@@ -51,8 +74,28 @@ class UDPRoverServer:
         self._tx_lock   = threading.Lock()
         self._last_client_addr: tuple[str, int] | None = None
 
+        # Estado compartido del Cliente 2 (Cámara Aérea TCP:6000)
+        self._cam_lock = threading.Lock()
+        self._cam_connected = False
+        self._latest_pose: dict = {"x": 0.0, "y": 0.0, "rotacion": 0.0, "detected": False}
+        self._latest_image_b64: str | None = None
+        self._last_pose_ts: float = 0.0
+
+        # Modo de navegación activo ("MANU" por defecto, alternable con "AUTO")
+        self._mode_lock = threading.Lock()
+        self._nav_mode = "MANU"
+
         self._sock = self._open_udp(udp_ip, udp_port)
+        self._cam_sock = self._open_camera_tcp(udp_ip, camera_port)
+
         self.controller.set_async_callback(self._push_async_event)
+        self.navigator = AutonomousNavigator(
+            controller=self.controller,
+            pose_provider=self.get_camera_pose,
+            notify_callback=self._push_async_event,
+            planner=planner,
+        )
+        self.controller.set_hardware_event_listener(self.navigator.on_hardware_event)
 
         self._t1 = threading.Thread(
             target=self._wifi_listener_worker,
@@ -64,8 +107,14 @@ class UDPRoverServer:
             daemon=True,
             name="CommandDispatcher",
         )
+        self._t3 = threading.Thread(
+            target=self._camera_tcp_listener_worker,
+            daemon=True,
+            name="CameraTCPListener",
+        )
 
     def _open_udp(self, ip: str, port: int) -> socket.socket:
+        """Abre y enlaza el socket UDP principal para comandos del Cliente 1."""
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         _disable_windows_udp_connreset(s)
@@ -73,6 +122,38 @@ class UDPRoverServer:
         s.settimeout(0.5)
         print(f"[UDP ] Servidor enlazado en {ip}:{port}")
         return s
+
+    def _open_camera_tcp(self, ip: str, port: int) -> socket.socket:
+        """Abre y enlaza el socket TCP para recibir pose e imagen desde CamaraBueno.py."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((ip, port))
+        s.listen(1)
+        s.settimeout(0.5)
+        print(f"[CAM ] Servidor TCP de cámara escuchando en {ip}:{port}")
+        return s
+
+    @property
+    def nav_mode(self) -> str:
+        """Retorna el modo de navegación activo ('MANU' o 'AUTO')."""
+        with self._mode_lock:
+            return self._nav_mode
+
+    def get_camera_pose(self) -> dict:
+        """Retorna de forma thread-safe la última pose ArUco recibida, estado de conexión y antigüedad."""
+        with self._cam_lock:
+            pose = dict(self._latest_pose)
+            connected = self._cam_connected
+            last_ts = self._last_pose_ts
+        age_s = (time.monotonic() - last_ts) if last_ts > 0.0 else 999.0
+        pose["connected"] = connected
+        pose["age_s"] = age_s
+        return pose
+
+    def get_latest_image_b64(self) -> str | None:
+        """Retorna el último frame JPEG en base64 enviado por CamaraBueno.py (sin decodificar)."""
+        with self._cam_lock:
+            return self._latest_image_b64
 
     def _flush_pending_commands(self):
         """Flushes unexecuted commands when an emergency STOP arrives."""
@@ -88,7 +169,78 @@ class UDPRoverServer:
             print(f"[UDP PRIORITY] STOP descartó {flushed} comando(s) pendiente(s) en cola.")
 
     # ── Thread Workers ───────────────────────────────────────────────────────
+    def _camera_tcp_listener_worker(self):
+        """
+        Hilo 3 (basado en Pruebas.py): acepta conexiones TCP de CamaraBueno.py en puerto 6000,
+        lee líneas JSON delimitadas por '\\n' y actualiza la pose ArUco compartida.
+        """
+        print(f"[{threading.current_thread().name}] Esperando conexión de cámara en puerto {self.camera_port}...")
+        while not self._stop.is_set():
+            try:
+                conn, addr = self._cam_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError as e:
+                if not self._stop.is_set():
+                    print(f"[CÁMARA ERR] {e}")
+                break
+
+            print(f"[CÁMARA] Conectado con {addr[0]}:{addr[1]}")
+            conn.settimeout(0.5)
+            with self._cam_lock:
+                self._cam_connected = True
+
+            buffer = ""
+            try:
+                while not self._stop.is_set():
+                    try:
+                        data = conn.recv(CAM_BUF_SIZE)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+
+                    buffer += data.decode("utf-8", errors="ignore")
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        clean_line = line.strip()
+                        if not clean_line:
+                            continue
+                        try:
+                            payload = json.loads(clean_line)
+                        except json.JSONDecodeError:
+                            continue
+
+                        pose_in = payload.get("pose")
+                        img_in = payload.get("image")
+                        if isinstance(pose_in, dict):
+                            with self._cam_lock:
+                                self._latest_pose = {
+                                    "x": float(pose_in.get("x", 0.0)),
+                                    "y": float(pose_in.get("y", 0.0)),
+                                    "rotacion": float(pose_in.get("rotacion", 0.0)),
+                                    "detected": bool(pose_in.get("detected", False)),
+                                }
+                                if isinstance(img_in, str):
+                                    self._latest_image_b64 = img_in
+                                self._last_pose_ts = time.monotonic()
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                with self._cam_lock:
+                    self._cam_connected = False
+                    self._latest_pose = {"x": 0.0, "y": 0.0, "rotacion": 0.0, "detected": False}
+                    self._latest_image_b64 = None
+                if not self._stop.is_set():
+                    print("[CÁMARA] Desconectada. Esperando reconexión...")
+        print(f"[{threading.current_thread().name}] Detenido.")
+
     def _wifi_listener_worker(self):
+        """Hilo 1: recibe datagramas UDP del Cliente 1 con preempción inmediata para STOP/MANU."""
         print(f"[{threading.current_thread().name}] Escuchando comandos UDP...")
         while not self._stop.is_set():
             try:
@@ -98,7 +250,9 @@ class UDPRoverServer:
                     with self._addr_lock:
                         self._last_client_addr = addr
                     print(f"[UDP RX] '{cmd}' desde {addr[0]}:{addr[1]}")
-                    if self.controller.is_emergency_stop(cmd):
+                    upper_cmd = cmd.upper()
+                    if self.controller.is_emergency_stop(cmd) or upper_cmd == "MANU":
+                        self.navigator.cancel(stop_rover=False)
                         self._flush_pending_commands()
                     self._q.put((cmd, addr))
             except (socket.timeout, ConnectionResetError):
@@ -108,7 +262,80 @@ class UDPRoverServer:
                     print(f"[UDP ERR] {e}")
         print(f"[{threading.current_thread().name}] Detenido.")
 
+    @staticmethod
+    def _parse_xy_args(args: list[str]) -> tuple[float, float] | None:
+        """Extrae coordenadas métricas `(x, y)` desde argumentos de comando."""
+        if len(args) != 2:
+            return None
+        try:
+            return (float(args[0]), float(args[1]))
+        except ValueError:
+            return None
+
+    def _handle_navigation_mode_command(self, cmd: str) -> str | None:
+        """
+        Procesa comandos de modo (`MANU`, `AUTO [x y]`, `META <x> <y>`) y valida
+        bloqueos de tracción manual cuando el modo `AUTO` está activo.
+        Retorna el texto de respuesta si el comando fue gestionado, o `None` para flujo normal.
+        """
+        clean = " ".join(cmd.replace(",", " ").strip().split())
+        if not clean:
+            return None
+        tokens = clean.split(" ")
+        verb = tokens[0].replace("_", "-").upper()
+        args = tokens[1:]
+
+        if verb == "MANU":
+            if args:
+                return "[ERROR] Sintaxis invalida. Usa: MANU"
+            self.navigator.cancel(stop_rover=False)
+            stop_reply = self.controller.emergency_stop()
+            with self._mode_lock:
+                self._nav_mode = "MANU"
+            return f"Modo MANU activado (control manual por defecto). {stop_reply}"
+
+        if verb == "AUTO":
+            if len(args) == 0:
+                self.navigator.cancel(stop_rover=False)
+                self.controller.emergency_stop()
+                with self._mode_lock:
+                    self._nav_mode = "AUTO"
+                pose = self.get_camera_pose()
+                cam_info = (
+                    f"Cámara conectada (ArUco={'DETECTADO' if pose['detected'] else 'buscando'})."
+                    if pose["connected"]
+                    else f"Esperando CamaraBueno.py en TCP:{self.camera_port}."
+                )
+                return f"Modo AUTO activado. {cam_info} Envía META <x> <y> o AUTO <x> <y> (en metros)."
+
+            coords = self._parse_xy_args(args)
+            if coords is None:
+                return "[ERROR] Sintaxis invalida. Usa: AUTO o AUTO <x_m> <y_m>"
+            with self._mode_lock:
+                self._nav_mode = "AUTO"
+            return self.navigator.start_mission(coords[0], coords[1])
+
+        if verb == "META":
+            coords = self._parse_xy_args(args)
+            if coords is None:
+                return "[ERROR] Sintaxis invalida. Usa: META <x_m> <y_m>"
+            if self.nav_mode != "AUTO":
+                return "[AVISO] Debes activar primero el modo AUTO (usa: AUTO o AUTO <x> <y>)."
+            return self.navigator.start_mission(coords[0], coords[1])
+
+        if self.controller.is_emergency_stop(cmd):
+            self.navigator.cancel(stop_rover=False)
+            with self._mode_lock:
+                self._nav_mode = "MANU"
+            return None
+
+        if self.nav_mode == "AUTO" and verb in _MANUAL_DRIVE_VERBS:
+            return "[AVISO] Modo AUTO activo: comandos manuales de ruedas bloqueados. Usa MANU o ALTO."
+
+        return None
+
     def _command_dispatcher_worker(self):
+        """Hilo 2: ejecuta comandos de modo/control y devuelve respuestas por UDP al Cliente 1."""
         print(f"[{threading.current_thread().name}] Listo para despachar a control.py...")
         while not self._stop.is_set():
             try:
@@ -118,9 +345,15 @@ class UDPRoverServer:
 
             try:
                 if cmd.upper() == "PING":
-                    reply = "Conectado al Rover (Raspberry Pi 5 lista)"
+                    pose = self.get_camera_pose()
+                    cam_str = "Cámara ON" if pose["connected"] else "Cámara OFF"
+                    reply = f"Conectado al Rover (Raspberry Pi 5 lista | Modo={self.nav_mode} | {cam_str})"
                 else:
-                    reply = self.controller.execute_command(cmd, defer_events=True)
+                    mode_reply = self._handle_navigation_mode_command(cmd)
+                    if mode_reply is not None:
+                        reply = mode_reply
+                    else:
+                        reply = self.controller.execute_command(cmd, defer_events=True)
 
                 self._send_udp(reply, addr)
                 print(f"[TX->UDP] '{reply}' -> {addr[0]}:{addr[1]}")
@@ -143,6 +376,7 @@ class UDPRoverServer:
             print(f"[EVENT->UDP] '{message}' -> {target[0]}:{target[1]}")
 
     def _send_udp(self, text: str, addr: tuple[str, int]):
+        """Envía de forma thread-safe un datagrama UDP de respuesta hacia `addr`."""
         with self._tx_lock:
             try:
                 self._sock.sendto(text.encode("utf-8"), addr)
@@ -152,20 +386,26 @@ class UDPRoverServer:
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
     def start(self):
+        """Inicia los hilos WiFiListener, CommandDispatcher y CameraTCPListener."""
         self._t1.start()
         self._t2.start()
-        print("[SERVER] Hilos WiFiListener y CommandDispatcher activos.")
+        self._t3.start()
+        print("[SERVER] Hilos WiFiListener, CommandDispatcher y CameraTCPListener activos.")
 
     def shutdown(self):
-        print("\n[SERVER] Cerrando servidor UDP...")
+        """Cancela navegación autónoma, detiene los 3 hilos de red y cierra los sockets."""
+        print("\n[SERVER] Cerrando servidor UDP/TCP...")
+        self.navigator.cancel(stop_rover=False)
         self._stop.set()
         self._t1.join(timeout=1.0)
         self._t2.join(timeout=1.0)
-        try:
-            self._sock.close()
-        except Exception:
-            pass
-        print("[SERVER] Servidor UDP cerrado.")
+        self._t3.join(timeout=1.0)
+        for s in (self._sock, self._cam_sock):
+            try:
+                s.close()
+            except Exception:
+                pass
+        print("[SERVER] Servidor UDP/TCP cerrado.")
 
 
 if __name__ == "__main__":

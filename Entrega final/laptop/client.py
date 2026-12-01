@@ -1,13 +1,13 @@
 """
-laptop/client.py — Object-Oriented Dual-Terminal UDP Client for Rover Control (Entrega Final).
+laptop/client.py — Cliente UDP de Doble Terminal para Control del Rover (Entrega Final).
 
-Architecture:
-  - Terminal 1 (Command CLI)      : Sends actuator & mobility commands to the Raspberry Pi 5
-                                    UDP server (MOVE-FORWARD 50, TURN-RIGHT 20, TURN-RIGHT 80 20,
-                                    ARM-EXTEND, ARM-HOME, STOP, STATUS, etc.).
-  - Terminal 2 (Response Monitor) : Automatically opened by client.py in a separate console window
-                                    (--monitor mode) using an OS-assigned conflict-free ephemeral
-                                    localhost UDP port and deterministic __MONITOR_READY__ handshake.
+Arquitectura y Modos de Navegación:
+  - Terminal 1 (Command CLI)      : Envía comandos hacia la Raspberry Pi 5 por UDP:2222 y permite
+                                    alternar entre modo `MANU` (por defecto, comandos cotidianos como
+                                    ADELANTE, ATRAS, GIRARD, BRAZO, etc.) y modo `AUTO` (navegación
+                                    autónoma con cámara aérea ArUco + planificador A* indicando meta en metros).
+  - Terminal 2 (Response Monitor) : Se abre automáticamente en otra consola (`--monitor`) usando
+                                    puerto local efímero sin conflictos y handshake `__MONITOR_READY__`.
 """
 import argparse
 import os
@@ -165,6 +165,7 @@ class RoverControlClient:
 
         self._stop = threading.Event()
         self._got_first_reply = threading.Event()
+        self._nav_mode = "MANU"  # Modo por defecto: control manual cotidiano
         self._monitor_proc: subprocess.Popen | None = None
         self._rx_thread = threading.Thread(
             target=self._udp_receiver_worker,
@@ -307,11 +308,81 @@ class RoverControlClient:
         print("    GIROD <1-360>                 Ej: GIROD 20    (Giro cerrado 20° a la derecha)")
         print("    GIROI <1-360>                 Ej: GIROI 20    (Giro cerrado 20° a la izquierda)")
         print("    ESTADO                        Consulta IMU y Ultrasónicos (alias: STATUS)")
+        print("-" * 74)
+        print("  Modos de Navegación (Manual por defecto <-> Autónomo A* + ArUco):")
+        print("    MANU                          Modo manual por defecto (control con comandos)")
+        print("    AUTO                          Activa modo autónomo y solicita meta X, Y (m)")
+        print("    AUTO <x_m> <y_m>              Ej: AUTO 1.20 0.80 (navega directo a la meta)")
+        print("    META <x_m> <y_m>              Ej: META 1.50 0.60 (actualiza meta en modo AUTO)")
+        print("-" * 74)
         print("    AYUDA                         Muestra esta ayuda (alias: HELP, h)")
         print("    SALIR                         Detiene el rover y cierra el cliente (alias: QUIT, q)")
         print("=" * 74)
 
+    @staticmethod
+    def _prompt_auto_target() -> tuple[float, float] | None:
+        """Solicita al usuario las coordenadas métricas (X, Y en metros) para navegación AUTO."""
+        try:
+            raw_x = input("  [AUTO] Objetivo X en metros (Enter para solo activar AUTO): ").strip()
+            if not raw_x:
+                return None
+            raw_y = input("  [AUTO] Objetivo Y en metros: ").strip()
+            if not raw_y:
+                return None
+            return (float(raw_x), float(raw_y))
+        except ValueError:
+            print("  [ERR] Coordenada inválida. Usa números en metros (ej: 1.20).")
+            return None
+
+    def _process_cli_entry(self, entry: str) -> bool:
+        """
+        Procesa una línea ingresada por el usuario en Terminal 1, gestionando alternancia
+        de modos `MANU`/`AUTO`, consulta de ayuda y salida segura.
+        Retorna `False` cuando el usuario solicita cerrar el cliente.
+        """
+        clean = " ".join(entry.replace(",", " ").strip().split())
+        if not clean:
+            return True
+
+        low = clean.lower()
+        if low in ("q", "quit", "exit", "salir"):
+            print("  [INFO] Enviando ALTO de seguridad y cerrando...")
+            self._nav_mode = "MANU"
+            self.send_command("ALTO")
+            time.sleep(0.2)
+            return False
+        if low in ("help", "h", "?", "ayuda"):
+            self._print_help()
+            return True
+
+        tokens = clean.split(" ")
+        verb = tokens[0].upper()
+
+        if verb == "MANU":
+            self._nav_mode = "MANU"
+            self.send_command("MANU")
+            return True
+
+        if verb == "AUTO":
+            self._nav_mode = "AUTO"
+            if len(tokens) == 1:
+                coords = self._prompt_auto_target()
+                if coords is not None:
+                    self.send_command(f"AUTO {coords[0]:.3f} {coords[1]:.3f}")
+                else:
+                    self.send_command("AUTO")
+            else:
+                self.send_command(entry)
+            return True
+
+        if verb in ("ALTO", "STOP", "PARAR", "DETENER"):
+            self._nav_mode = "MANU"
+
+        self.send_command(entry)
+        return True
+
     def run_cli(self):
+        """Ejecuta el bucle interactivo principal de la Terminal 1 (Comandos del Rover)."""
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         if os.name == "nt":
@@ -320,25 +391,16 @@ class RoverControlClient:
         self.start()
         self._print_help()
         print(f"  Conectado hacia Raspberry Pi -> {self._server_addr[0]}:{self._server_addr[1]}")
+        print("  Modo inicial: MANU (escribe AUTO para navegación autónoma con cámara ArUco)")
         print("  (Las respuestas de la Raspberry Pi se muestran en la 2da terminal)\n")
 
         try:
             while True:
-                entry = input("[COMANDO ROVER] > ").strip()
+                entry = input(f"[{self._nav_mode} - ROVER] > ").strip()
                 if not entry:
                     continue
-
-                low = entry.lower()
-                if low in ("q", "quit", "exit", "salir"):
-                    print("  [INFO] Enviando ALTO de seguridad y cerrando...")
-                    self.send_command("ALTO")
-                    time.sleep(0.2)
+                if not self._process_cli_entry(entry):
                     break
-                if low in ("help", "h", "?", "ayuda"):
-                    self._print_help()
-                    continue
-
-                self.send_command(entry)
         except KeyboardInterrupt:
             print("\n  [INFO] Interrupción detectada. Enviando ALTO...")
             self.send_command("ALTO")
