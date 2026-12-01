@@ -39,7 +39,7 @@ def save_capture(frame, acquired_at: datetime, features, classification, telemet
         'ultrasonico_1_cm':telemetry.us1_cm,
         'ultrasonico_2_cm':telemetry.us2_cm,
         'estado_ajuste':'LISTO',
-        'imagen_path':str(Path('capturas')/path.name)
+        'imagen_path':(Path('capturas')/path.name).as_posix()
     }
     try:
         append_capture_csv(csv_path,row)
