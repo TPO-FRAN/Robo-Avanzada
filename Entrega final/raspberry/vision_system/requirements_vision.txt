@@ -1,0 +1,8 @@
+# Raspberry Pi OS: se recomienda apt para python3-opencv/numpy/python3-picamera2.
+# Crea venv --system-site-packages para aprovechar esos módulos.
+pyserial>=3.5
+scikit-learn>=1.2
+joblib>=1.2
+# SOLO si OpenCV no está instalado mediante apt:
+# opencv-python>=4.8
+# numpy>=1.24

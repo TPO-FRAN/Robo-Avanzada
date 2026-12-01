@@ -1,0 +1,11 @@
+# Salidas generadas sin alterar .gitignore principal
+__pycache__/
+*.pyc
+.venv*/
+capturas/
+resultados.csv
+dataset/originales/
+dataset/*.csv
+models/*.joblib
+pruebas_camara/
+pruebas_vision/
