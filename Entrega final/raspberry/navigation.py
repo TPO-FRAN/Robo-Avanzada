@@ -428,7 +428,7 @@ class AutonomousNavigator:
 
         # Error angular grande: giro diferencial en sitio antes de avanzar
         if abs(err_deg) > 25.0:
-            turn_spd = int(round(clamp(1.0 * abs(err_deg), 30.0, 55.0)))
+            turn_spd = int(round(clamp(1.0 * abs(err_deg), 60.0, 75.0)))
             if err_deg > 0.0:
                 # Objetivo a la izquierda (CCW): rueda izq atrás, der adelante
                 return (-turn_spd, turn_spd)
@@ -437,10 +437,10 @@ class AutonomousNavigator:
 
         # Reducir avance y corrección de rumbo juntos al acercarse a la meta.
         factor = clamp(dist_goal_m / GOAL_SLOWDOWN_M, 0.0, 1.0)
-        base_spd = 15.0 + 25.0 * factor
-        diff = 0.8 * err_deg * (base_spd / 40.0)
-        left_pct = round(clamp(base_spd - diff, 10.0, 60.0))
-        right_pct = round(clamp(base_spd + diff, 10.0, 60.0))
+        base_spd = 60.0 + 20.0 * factor           # 60% cerca .. 80% lejos
+        diff = 0.8 * err_deg * (base_spd / 80.0)
+        left_pct = round(clamp(base_spd - diff, 50.0, 100.0))
+        right_pct = round(clamp(base_spd + diff, 50.0, 100.0))
         return (left_pct, right_pct)
 
     def _navigation_loop(
