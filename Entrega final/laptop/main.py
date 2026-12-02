@@ -1,4 +1,4 @@
-"""HMI única para Robo-Avanzada: 2 cámaras + controles de brazo/visión + terminal UDP.
+"""HMI única para Robo-Avanzada: 2 cámaras USB + terminal UDP y estados de visión.
 
 Usa exactamente el cliente existente (RoverControlClient de client.py) sin
 modificar su protocolo. Ninguna cámara se abre directamente en la laptop.
@@ -197,67 +197,13 @@ class RoverHMI:
                                      font=("Segoe UI", 10, "bold"), padx=12, pady=6)
         self.vision_badge.pack(side="right", padx=(0, 8))
 
-        bar = tk.Frame(self.root, bg=CARD, padx=18, pady=9)
-        bar.pack(fill="x", padx=18)
-        self._button(bar, "MANU", lambda: self.send("MANU"), BLUE).pack(side="left", padx=3)
-        self._button(bar, "AUTO", lambda: self.send("AUTO"), BLUE).pack(side="left", padx=3)
-        self._button(bar, "ESTADO", lambda: self.send("ESTADO"), "#425F86").pack(side="left", padx=3)
-        tk.Label(bar, text="Velocidad %:", bg=CARD, fg=FG,
-                 font=("Segoe UI", 10)).pack(side="left", padx=(16, 5))
-        self.speed = tk.Spinbox(bar, from_=1, to=100, width=4, justify="center",
-                                font=("Segoe UI", 11), bg=FRAME, fg=FG,
-                                insertbackground=FG, relief="flat", buttonbackground=FRAME)
-        self.speed.delete(0, "end")
-        self.speed.insert(0, "40")
-        self.speed.pack(side="left")
-        for label, verb in (("↑", "ADELANTE"), ("↓", "ATRAS"),
-                            ("↶", "GIRARI"), ("↷", "GIRARD")):
-            self._button(bar, label, lambda v=verb: self.send(f"{v} {self._speed()}"),
-                         "#25496E").pack(side="left", padx=3)
-        self._button(bar, "■  ALTO (ESC)", self.emergency_stop, RED,
-                     padx=15).pack(side="right")
-
-        arm_bar = tk.Frame(self.root, bg=CARD, padx=18, pady=8)
-        arm_bar.pack(fill="x", padx=18, pady=(6, 0))
-        tk.Label(arm_bar, text="BRAZO:", bg=CARD, fg=MUTED,
-                 font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
-        self._button(arm_bar, "BRAZOEXT", lambda: self.send("BRAZOEXT"), "#25496E").pack(side="left", padx=3)
-        self._button(arm_bar, "BRAZOH", lambda: self.send("BRAZOH"), "#25496E").pack(side="left", padx=3)
-        tk.Label(arm_bar, text="Base°:", bg=CARD, fg=FG,
-                 font=("Segoe UI", 9)).pack(side="left", padx=(10, 4))
-        self.arm_base = tk.Spinbox(arm_bar, from_=0, to=180, width=4, justify="center",
-                                   font=("Segoe UI", 10), bg=FRAME, fg=FG,
-                                   insertbackground=FG, relief="flat", buttonbackground=FRAME)
-        self.arm_base.delete(0, "end")
-        self.arm_base.insert(0, "90")
-        self.arm_base.pack(side="left")
-        tk.Label(arm_bar, text="Codo°:", bg=CARD, fg=FG,
-                 font=("Segoe UI", 9)).pack(side="left", padx=(8, 4))
-        self.arm_elbow = tk.Spinbox(arm_bar, from_=0, to=180, width=4, justify="center",
-                                    font=("Segoe UI", 10), bg=FRAME, fg=FG,
-                                    insertbackground=FG, relief="flat", buttonbackground=FRAME)
-        self.arm_elbow.delete(0, "end")
-        self.arm_elbow.insert(0, "90")
-        self.arm_elbow.pack(side="left")
-        self._button(arm_bar, "BRAZO", self._send_arm, "#25496E").pack(side="left", padx=(6, 8))
-
-        tk.Label(arm_bar, text="|", bg=CARD, fg="#365073",
-                 font=("Segoe UI", 12, "bold")).pack(side="left", padx=6)
-        tk.Label(arm_bar, text="VISIÓN:", bg=CARD, fg=MUTED,
-                 font=("Segoe UI", 9, "bold")).pack(side="left", padx=(4, 6))
-        self._button(arm_bar, "AJUSTAR", lambda: self.send("AJUSTAR"), BLUE).pack(side="left", padx=3)
-        self.capture_btn = self._button(arm_bar, "CAPTURAR", lambda: self.send("CAPTURAR"), "#25496E")
-        self.capture_btn.pack(side="left", padx=3)
-        self._button(arm_bar, "CANCELAR", lambda: self.send("CANCELAR"), "#9B4D25").pack(side="left", padx=3)
-        self._button(arm_bar, "VISIÓN ?", lambda: self.send("VISION_ESTADO"), "#425F86").pack(side="left", padx=3)
-
         camera_area = tk.Frame(self.root, bg=BG, padx=18, pady=12)
         camera_area.pack(fill="both", expand=True)
         camera_area.grid_columnconfigure(0, weight=1, uniform="cams")
         camera_area.grid_columnconfigure(1, weight=1, uniform="cams")
         camera_area.grid_rowconfigure(0, weight=1)
         for col, (key, title, subtitle) in enumerate((
-            ("fija", "CÁMARA FIJA", "Vista aérea · ArUco · TCP 6000"),
+            ("fija", "CÁMARA FIJA", "Vista inferior del rover · Cámara USB"),
             ("movil", "CÁMARA MÓVIL · VISIÓN", "Brazo 2 GDL · HSV + Hu + Perceptrón"),
         )):
             panel = tk.Frame(camera_area, bg=CARD, padx=10, pady=10)
@@ -317,31 +263,12 @@ class RoverHMI:
         self.command_entry.bind("<Up>", self._history_up)
         self.command_entry.bind("<Down>", self._history_down)
         self._button(entry_row, "ENVIAR ↵", self._submit, BLUE).pack(side="left", padx=(8, 0))
-        self._button(entry_row, "AYUDA", self._help, "#425F86").pack(side="left", padx=(5, 0))
 
     @staticmethod
     def _button(parent, text, command, bg, padx=10):
         return tk.Button(parent, text=text, command=command, bg=bg, fg="white",
                          activebackground=bg, activeforeground="white", borderwidth=0,
                          font=("Segoe UI", 10, "bold"), padx=padx, pady=7, cursor="hand2")
-
-    def _speed(self):
-        try:
-            return str(max(1, min(100, int(self.speed.get()))))
-        except ValueError:
-            return "40"
-
-    def _send_arm(self):
-        try:
-            base = int(self.arm_base.get())
-            elbow = int(self.arm_elbow.get())
-        except ValueError:
-            self._write_log("Ángulos de brazo inválidos; usa enteros 0..180.", "err")
-            return
-        if not (0 <= base <= 180 and 0 <= elbow <= 180):
-            self._write_log("Ángulos de brazo fuera de rango (0..180).", "err")
-            return
-        self.send(f"BRAZO {base} {elbow}")
 
     def _start_client(self):
         try:
@@ -446,8 +373,6 @@ class RoverHMI:
 
     def _set_vision_badge(self, text: str, fg: str, capture_ready: bool = False):
         self.vision_badge.configure(text=text, fg=fg)
-        btn_bg = "#189B74" if capture_ready else "#25496E"
-        self.capture_btn.configure(bg=btn_bg, activebackground=btn_bg)
 
     def _update_vision_from_message(self, message: str, default_tag: str) -> str:
         if "[VISION][ERROR]" in message:

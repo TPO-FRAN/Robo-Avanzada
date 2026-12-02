@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """HTTP de solo lectura para la HMI.
 
-/fija.jpg reutiliza el JPEG que ya recibe server.py desde CamaraBueno.py
-por TCP:6000. /movil.jpg (y /brazo.jpg) sirve la cámara móvil del brazo con
+/fija.jpg sirve la cámara USB inferior del rover, independiente de ArUco.
+/movil.jpg (y /brazo.jpg) sirve la cámara móvil del brazo con
 el pipeline de vision_system en vivo (HSV, contorno, Hu, Perceptrón y overlay)
 siendo ArmVisionCameraHub el único propietario físico de dicha cámara.
 """
 from __future__ import annotations
 
-import base64
-import binascii
+import os
 import json
 import threading
 import time
@@ -44,7 +43,7 @@ class ArmVisionCameraHub:
         self._timestamp = 0.0
         self._raw_frame = None
         self._raw_ts = 0.0
-        self._error = "Cámara móvil todavía no iniciada"
+        self._error = "Cámara todavía no iniciada"
 
         self._lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
@@ -228,7 +227,7 @@ class ArmVisionCameraHub:
         return cfg, classifier, tracker, model_mtime
 
     def _capture_loop(self):
-        # Importaciones tardías: la cámara es opcional; la HMI fija no necesita OpenCV.
+        # Importaciones tardías: las cámaras USB necesitan OpenCV.
         try:
             import cv2
             from vision_system.camera_mobile import CamaraMovil
@@ -343,6 +342,7 @@ class HMIImageServer:
         arm_hub: ArmVisionCameraHub | None = None,
         vision_enabled: bool = True,
         vision_manager=None,
+        fixed_usb=None,
     ):
         self.rover = rover_udp_server
         self._vision_manager = vision_manager
@@ -357,6 +357,20 @@ class HMIImageServer:
             )
         else:
             self.mobile = None
+
+        # La cámara fija no participa en el reconocimiento del brazo.
+        def usb_path(source):
+            value = str(source)
+            return os.path.realpath("/dev/video" + value if value.isdecimal() else value)
+
+        mobile_source = self.mobile.usb if self.mobile is not None else None
+        if fixed_usb is not None and mobile_source is not None:
+            if usb_path(fixed_usb) == usb_path(mobile_source):
+                raise ValueError("Las cámaras fija y móvil deben usar dispositivos USB distintos.")
+        self.fixed = (
+            ArmVisionCameraHub(usb=fixed_usb, vision_enabled=False)
+            if fixed_usb is not None else None
+        )
 
         owner = self
 
@@ -398,9 +412,14 @@ class HMIImageServer:
                     else:
                         vision_info = {"habilitada": False, "estado": "NO_CONFIGURADA"}
 
+                    fixed_ready = owner._fixed_image() is not None
                     result = {
-                        "fija_conectada": bool(pose.get("connected")),
-                        "fija_actualizada": pose.get("age_s", 999.0) < 2.0,
+                        "fija_configurada": owner.fixed is not None,
+                        "fija_conectada": fixed_ready,
+                        "fija_actualizada": fixed_ready,
+                        "fija_error": owner.fixed.get_error() if owner.fixed else "Configura --fixed-usb",
+                        "aruco_conectada": bool(pose.get("connected")),
+                        "aruco_actualizada": pose.get("age_s", 999.0) < 2.0,
                         "movil_configurada": owner.mobile is not None,
                         "movil_error": owner.mobile.get_error()
                         if owner.mobile
@@ -434,24 +453,11 @@ class HMIImageServer:
         self.port = self._http.server_address[1]
 
     def _fixed_image(self):
-        if self.rover is None:
-            return None
-        pose = self.rover.get_camera_pose()
-        if not pose.get("connected") or pose.get("age_s", 999) > 2.0:
-            return None
-        text = self.rover.get_latest_image_b64()
-        if not text or not isinstance(text, str):
-            return None
-        try:
-            # Admite base64 puro o data:image/jpeg;base64,...
-            text = text.split(",", 1)[-1] if text.startswith("data:") else text
-            image = base64.b64decode(text, validate=False)
-            # El emisor CamaraBueno debe enviar JPEG (no un PNG codificado).
-            return image if image.startswith(b"\xff\xd8\xff") else None
-        except (ValueError, binascii.Error):
-            return None
+        return self.fixed.get_jpeg() if self.fixed else None
 
     def start(self):
+        if self.fixed:
+            self.fixed.start()
         if self.mobile:
             self.mobile.start()
         self._thread.start()
@@ -460,6 +466,8 @@ class HMIImageServer:
     def shutdown(self):
         self._http.shutdown()
         self._http.server_close()
+        if self.fixed:
+            self.fixed.stop()
         if self.mobile:
             self.mobile.stop()
         if self._thread.is_alive():

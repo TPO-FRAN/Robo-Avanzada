@@ -4,7 +4,7 @@ raspberry/main.py — Orquestador principal del rover (Entrega final).
 
 Conserva el control original UART + UDP:2222 + ArUco TCP:6000.
 Integra el hub de cámara móvil del brazo con vision_system y snapshots HTTP
-para visualizar ambas cámaras en laptop/main.py.
+para visualizar la cámara inferior USB y la del brazo en laptop/main.py.
 """
 import argparse
 import sys
@@ -29,6 +29,7 @@ class RoverApplication:
         mobile_csi=None,
         no_hmi: bool = False,
         enable_vision: bool = True,
+        fixed_usb=None,
     ):
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -41,6 +42,7 @@ class RoverApplication:
             except Exception:
                 pass
 
+        self.fixed_usb = fixed_usb
         self.mobile_usb = mobile_usb
         self.mobile_csi = mobile_csi
         self.enable_vision = bool(enable_vision)
@@ -94,6 +96,7 @@ class RoverApplication:
                     ip=hmi_ip,
                     port=hmi_port,
                     arm_hub=self.arm_hub,
+                    fixed_usb=fixed_usb,
                     vision_enabled=self.enable_vision,
                     vision_manager=self.vision_manager,
                 )
@@ -115,6 +118,7 @@ class RoverApplication:
         print("  ROVER CONTROL SYSTEM — RASPBERRY PI 5 (Entrega Final)")
         print("  ESP32 DevKit | GY-511 | 2x HC-SR04 | Brazo 2 GDL")
         print(f"  Navegación: MANU / AUTO | ArUco TCP:{self.server.camera_port} + A*")
+        print(f"  Cámara fija inferior: {self.fixed_usb or 'sin configurar'}")
         print(f"  Cámara móvil: {cam_desc} | Visión: {vis_desc}")
         print(f"  Comandos: UDP:{self.server.udp_port}")
         print("=" * 68)
@@ -159,6 +163,8 @@ def main():
         action="store_true",
         help="Desactiva visión y overlay en la cámara del brazo (solo video crudo)",
     )
+    parser.add_argument("--fixed-usb", default=None,
+                        help="Ruta/índice USB de la cámara inferior, ej. /dev/video0")
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         "--mobile-usb",
@@ -182,6 +188,7 @@ def main():
         hmi_ip=args.hmi_ip,
         hmi_port=args.hmi_port,
         mobile_usb=args.mobile_usb,
+        fixed_usb=args.fixed_usb,
         mobile_csi=args.mobile_csi,
         no_hmi=args.no_hmi,
         enable_vision=not args.no_vision,

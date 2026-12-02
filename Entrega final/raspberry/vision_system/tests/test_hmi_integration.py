@@ -169,6 +169,60 @@ class TestHMIVisionIntegration(unittest.TestCase):
             if http_srv._thread.is_alive():
                 http_srv._thread.join(timeout=1.0)
 
+    def test_http_fixed_usb_is_independent_of_arm_and_aruco(self):
+        class FakeAerial:
+            def get_camera_pose(self):
+                return {"connected": True, "age_s": 0.0}
+
+            def get_latest_image_b64(self):
+                raise AssertionError("La cámara fija USB no debe leer ArUco")
+
+        arm = ArmVisionCameraHub(usb="/dev/video2", vision_enabled=True)
+        http_srv = HMIImageServer(FakeAerial(), ip="127.0.0.1", port=0,
+                                  fixed_usb="/dev/video0", arm_hub=arm)
+        try:
+            self.assertFalse(http_srv.fixed.vision_enabled)
+            self.assertIsNot(http_srv.fixed, arm)
+            raw_fixed = np.zeros((48, 64, 3), dtype=np.uint8)
+            raw_arm = _make_orange_marker_frame()
+            ok, fixed_enc = cv2.imencode(".jpg", raw_fixed)
+            self.assertTrue(ok)
+            ok, arm_enc = cv2.imencode(".jpg", raw_arm)
+            self.assertTrue(ok)
+            fixed_jpg, arm_jpg = fixed_enc.tobytes(), arm_enc.tobytes()
+            http_srv.fixed._publish_raw_frame(raw_fixed, fixed_jpg)
+            arm._publish_raw_frame(raw_arm, arm_jpg)
+            http_srv._thread.start()
+            opener = build_opener(ProxyHandler({}))
+            base = f"http://127.0.0.1:{http_srv.port}"
+            with opener.open(f"{base}/fija.jpg", timeout=2.0) as resp:
+                self.assertEqual(resp.read(), fixed_jpg)
+            with opener.open(f"{base}/movil.jpg", timeout=2.0) as resp:
+                self.assertEqual(resp.read(), arm_jpg)
+            with opener.open(f"{base}/estado", timeout=2.0) as resp:
+                data = json.loads(resp.read())
+                self.assertTrue(data["fija_actualizada"])
+                self.assertTrue(data["aruco_conectada"])
+            with http_srv.fixed._lock:
+                http_srv.fixed._timestamp = time.monotonic() - 10
+            with self.assertRaises(HTTPError) as ctx:
+                opener.open(f"{base}/fija.jpg", timeout=2.0)
+            self.assertEqual(ctx.exception.code, 503)
+            with opener.open(f"{base}/estado", timeout=2.0) as resp:
+                data = json.loads(resp.read())
+                self.assertFalse(data["fija_actualizada"])
+                self.assertTrue(data["aruco_conectada"])
+        finally:
+            if http_srv._thread.is_alive():
+                http_srv.shutdown()
+            else:
+                http_srv._http.server_close()
+
+    def test_http_rejects_duplicate_usb_device(self):
+        with self.assertRaisesRegex(ValueError, "dispositivos USB distintos"):
+            HMIImageServer(ip="127.0.0.1", port=0,
+                           fixed_usb="0", mobile_usb="/dev/video0")
+
     def test_udp_server_vision_dispatch_and_preemption(self):
         ctrl = _SimController()
         ctrl.start()
