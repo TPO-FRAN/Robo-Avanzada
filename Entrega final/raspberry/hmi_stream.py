@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """HTTP de solo lectura para la HMI.
 
-/fija.jpg sirve la cámara USB inferior del rover, independiente de ArUco.
-/movil.jpg (y /brazo.jpg) sirve la cámara móvil del brazo con
-el pipeline de vision_system en vivo (HSV, contorno, Hu, Perceptrón y overlay)
+/fija.jpg sirve la cámara USB inferior del rover (con rotación 180° para la UGREEN),
+independiente de ArUco.
+/movil.jpg (y /brazo.jpg) sirve la cámara móvil del brazo con el detector
+vision_hu (basado en prueba_vision_hu_v2: Hu + geometría + plantillas),
 siendo ArmVisionCameraHub el único propietario físico de dicha cámara.
 """
 from __future__ import annotations
 
-import os
 import json
+import math
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +20,7 @@ from urllib.parse import urlsplit
 
 
 class ArmVisionCameraHub:
-    """Único propietario de la cámara móvil del brazo: sirve JPEG anotado y frames crudos."""
+    """Único propietario de una cámara física: sirve JPEG anotado y frames crudos."""
 
     def __init__(
         self,
@@ -29,6 +31,7 @@ class ArmVisionCameraHub:
         height=480,
         vision_enabled: bool = True,
         vision_manager=None,
+        detector=None,
         swap_rb: bool = False,
         config_path=None,
         label: str = "MÓVIL",
@@ -40,11 +43,13 @@ class ArmVisionCameraHub:
         self.config_path = Path(config_path) if config_path is not None else None
         self.label = str(label)
         self._vision_manager = vision_manager
+        self._detector = detector
 
         self._frame = None
         self._timestamp = 0.0
         self._raw_frame = None
         self._raw_ts = 0.0
+        self._latest_analysis = None
         self._error = f"Cámara {self.label.lower()} todavía no iniciada"
 
         self._lock = threading.Lock()
@@ -57,10 +62,14 @@ class ArmVisionCameraHub:
         )
         self._vision_status = {
             "habilitada": self.vision_enabled,
-            "modelo_cargado": False,
+            "motor": "prueba_vision_hu_v2",
+            "plantillas": 0,
+            "plantillas_por_clase": {},
             "ajuste_habilitado": False,
             "detectado": False,
             "figura_actual": "",
+            "score": None,
+            "runner_up": None,
             "area_px2": 0.0,
             "centroide": None,
             "centrado": False,
@@ -72,6 +81,10 @@ class ArmVisionCameraHub:
     def set_vision_manager(self, vision_manager):
         with self._lock:
             self._vision_manager = vision_manager
+
+    def set_detector(self, detector):
+        with self._lock:
+            self._detector = detector
 
     def start(self):
         with self._lock:
@@ -95,6 +108,12 @@ class ArmVisionCameraHub:
             if self._raw_frame is None or time.monotonic() - self._raw_ts > max_age_s:
                 return None
             return self._raw_frame.copy(), self._raw_ts
+
+    def get_latest_snapshot(self, max_age_s: float = 2.0):
+        with self._lock:
+            if self._raw_frame is None or time.monotonic() - self._raw_ts > max_age_s:
+                return None
+            return self._raw_frame.copy(), self._latest_analysis, self._raw_ts
 
     def wait_next_raw_frame(self, after_ts: float = 0.0, timeout: float = 2.0):
         deadline = time.monotonic() + max(0.0, float(timeout))
@@ -142,11 +161,18 @@ class ArmVisionCameraHub:
             self._frame_cond.notify_all()
         return now
 
-    def _publish_raw_frame(self, frame_bgr, jpeg_bytes: bytes, vision_info: dict | None = None):
+    def _publish_raw_frame(
+        self,
+        frame_bgr,
+        jpeg_bytes: bytes,
+        vision_info: dict | None = None,
+        analysis=None,
+    ):
         now = time.monotonic()
         with self._frame_cond:
             self._raw_frame = frame_bgr.copy()
             self._raw_ts = now
+            self._latest_analysis = analysis
             self._frame = jpeg_bytes
             self._timestamp = now
             self._error = ""
@@ -154,14 +180,8 @@ class ArmVisionCameraHub:
                 self._vision_status.update(vision_info)
             self._frame_cond.notify_all()
 
-    def process_frame(self, frame_bgr, cfg, tracker, classifier):
-        from vision_system.features import draw_overlay
-        from vision_system.segmentation import marker_contours, orange_mask
-
-        mask = orange_mask(frame_bgr, cfg.hsv_min, cfg.hsv_max)
-        contours = marker_contours(mask, cfg.min_area, cfg.max_area_ratio)
-        feat = tracker.select(contours)
-        h, w = frame_bgr.shape[:2]
+    def process_frame(self, frame_bgr, detector):
+        analysis = detector.analyze(frame_bgr, update_tracker=True)
 
         with self._lock:
             vm = self._vision_manager
@@ -172,96 +192,64 @@ class ArmVisionCameraHub:
             except Exception:
                 pass
 
-        if feat is not None:
-            pred = classifier.predict(feat)
-            label = pred.label
-            centered = (
-                abs(feat.cx - w / 2) <= cfg.tolerance_x
-                and abs(feat.cy - h / 2) <= cfg.tolerance_y
-            )
-            area_px2 = round(float(feat.area_px2), 1)
-            centroide = [round(float(feat.cx), 1), round(float(feat.cy), 1)]
-        else:
-            label = "SIN MARCADOR"
-            centered = False
-            area_px2 = 0.0
-            centroide = None
+        adj_tag = "Ajuste AUTO" if detector.cfg.adjust_enabled else "Ajuste MANUAL"
+        status_text = f"{vm_state} | Hu v2 | {adj_tag}"
+        annotated = detector.draw_overlay(frame_bgr, analysis, status_text=status_text)
 
-        model_tag = "Modelo OK" if classifier.trained else "SIN_MODELO"
-        adj_tag = "Ajuste AUTO" if cfg.adjust_enabled else "Ajuste MANUAL"
-        status_text = f"{vm_state} | {model_tag} | {adj_tag}"
-
-        annotated = draw_overlay(
-            frame_bgr,
-            feat,
-            label,
-            tolerance_xy=(cfg.tolerance_x, cfg.tolerance_y),
-            status_text=status_text,
-            centered=centered,
-        )
+        p = analysis.primary
         info = {
             "habilitada": True,
-            "modelo_cargado": bool(classifier.trained),
-            "ajuste_habilitado": bool(cfg.adjust_enabled),
-            "detectado": feat is not None,
-            "figura_actual": label if feat is not None else "",
-            "area_px2": area_px2,
-            "centroide": centroide,
-            "centrado": centered,
+            "motor": "prueba_vision_hu_v2",
+            "plantillas": detector.total_templates(),
+            "plantillas_por_clase": detector.template_counts(),
+            "ajuste_habilitado": bool(detector.cfg.adjust_enabled),
+            "detectado": p is not None,
+            "figura_actual": p.label if p is not None else "",
+            "score": round(float(p.score), 3) if (p is not None and math.isfinite(p.score)) else None,
+            "runner_up": (
+                round(float(p.runner_up), 3)
+                if (p is not None and math.isfinite(p.runner_up))
+                else None
+            ),
+            "area_px2": round(float(p.area_px2), 1) if p is not None else 0.0,
+            "centroide": [round(float(p.cx), 1), round(float(p.cy), 1)] if p is not None else None,
+            "centrado": bool(p.centered) if p is not None else False,
             "ultimo_error": "",
         }
-        return annotated, info
-
-    def _load_vision_runtime(self):
-        from vision_system.classifier import ShapeClassifier
-        from vision_system.config import CONFIG_PATH, load_config
-        from vision_system.tracking import TargetTracker
-
-        cfg_path = self.config_path or CONFIG_PATH
-        source = ("usb", self.usb) if self.usb is not None else ("csi", self.csi)
-        cfg = load_config(cfg_path, camera_override=source)
-        classifier = ShapeClassifier()
-        tracker = TargetTracker(cfg.max_target_jump_px)
-        model_mtime = (
-            classifier.model_path.stat().st_mtime
-            if classifier.model_path.is_file()
-            else None
-        )
-        return cfg, classifier, tracker, model_mtime
+        return annotated, analysis, info
 
     def _capture_loop(self):
-        # Importaciones tardías: las cámaras USB necesitan OpenCV.
         try:
             import cv2
-            from vision_system.camera_mobile import CamaraMovil
+            from vision_hu.camera import CameraDevice
         except Exception as exc:
             with self._lock:
                 self._error = f"Faltan dependencias de la cámara móvil: {exc}"
             return
 
-        cfg = None
-        classifier = None
-        tracker = None
-        model_mtime = None
-        last_model_check = 0.0
-
-        if self.vision_enabled:
+        detector = self._detector
+        if self.vision_enabled and detector is None:
             try:
-                cfg, classifier, tracker, model_mtime = self._load_vision_runtime()
-                with self._lock:
-                    self._vision_status["modelo_cargado"] = bool(classifier.trained)
-                    self._vision_status["ajuste_habilitado"] = bool(cfg.adjust_enabled)
-                    self._vision_status["ultimo_error"] = ""
+                from vision_hu.detector import HuShapeDetector
+
+                detector = HuShapeDetector(self.config_path)
             except Exception as exc:
-                cfg = None
+                detector = None
                 with self._lock:
                     self._vision_status["ultimo_error"] = f"Visión en modo crudo: {exc}"
+
+        if detector is not None:
+            with self._lock:
+                self._vision_status["plantillas"] = detector.total_templates()
+                self._vision_status["plantillas_por_clase"] = detector.template_counts()
+                self._vision_status["ajuste_habilitado"] = bool(detector.cfg.adjust_enabled)
+                self._vision_status["ultimo_error"] = ""
 
         last_logged_error = None
         was_connected = False
         while not self._stop.is_set():
             try:
-                with CamaraMovil(
+                with CameraDevice(
                     usb=self.usb,
                     csi=self.csi,
                     ancho=self.width,
@@ -277,38 +265,22 @@ class ArmVisionCameraHub:
                         frame = camera.leer()
                         if self.label.upper() == "FIJA":
                             frame = cv2.rotate(frame, cv2.ROTATE_180)
-                        # Picamera2 en RGB888 ya entrega orden BGR para OpenCV;
-                        # solo permutar canales si se solicitó explícitamente.
                         if self.swap_rb:
                             frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
 
                         self._publish_raw_only(frame)
 
                         output_frame = frame
+                        analysis = None
                         vision_info = None
-                        if self.vision_enabled and cfg is not None:
-                            now = time.monotonic()
-                            if now - last_model_check >= 2.0:
-                                last_model_check = now
-                                try:
-                                    cur_mtime = (
-                                        classifier.model_path.stat().st_mtime
-                                        if classifier.model_path.is_file()
-                                        else None
-                                    )
-                                    if cur_mtime != model_mtime:
-                                        from vision_system.classifier import ShapeClassifier
-
-                                        classifier = ShapeClassifier()
-                                        model_mtime = cur_mtime
-                                except Exception:
-                                    pass
+                        if self.vision_enabled and detector is not None:
                             try:
-                                output_frame, vision_info = self.process_frame(
-                                    frame, cfg, tracker, classifier
+                                output_frame, analysis, vision_info = self.process_frame(
+                                    frame, detector
                                 )
                             except Exception as exc:
                                 output_frame = frame
+                                analysis = None
                                 vision_info = {"ultimo_error": f"Error overlay visión: {exc}"}
 
                         ok, encoded = cv2.imencode(
@@ -319,16 +291,17 @@ class ArmVisionCameraHub:
                         with self._lock:
                             self._frame = encoded.tobytes()
                             self._timestamp = time.monotonic()
+                            self._latest_analysis = analysis
                             self._error = ""
                             if vision_info is not None:
                                 self._vision_status.update(vision_info)
-                        # Limita codificación para dejar CPU disponible al control A*.
                         self._stop.wait(0.08)
             except Exception as exc:
                 err_msg = str(exc)
                 with self._lock:
                     self._frame = None
                     self._raw_frame = None
+                    self._latest_analysis = None
                     self._error = err_msg
                 with self._frame_cond:
                     self._frame_cond.notify_all()
@@ -339,7 +312,6 @@ class ArmVisionCameraHub:
                 self._stop.wait(2.0)
 
 
-# Alias retrocompatible si algún script externo importa el nombre anterior.
 MobileCameraReader = ArmVisionCameraHub
 
 
@@ -384,14 +356,14 @@ class HMIImageServer:
                 raise ValueError("Las cámaras fija y móvil deben usar dispositivos USB distintos.")
         self.fixed = (
             ArmVisionCameraHub(usb=fixed_usb, vision_enabled=False, label="FIJA")
-            if fixed_usb is not None else None
+            if fixed_usb is not None
+            else None
         )
 
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
-                # Evita llenar la terminal con ~10 solicitudes por segundo.
                 return
 
             def _send(self, code, payload: bytes, content_type: str):
@@ -420,6 +392,7 @@ class HMIImageServer:
                         vm_st = owner._vision_manager.get_overlay_status()
                         vision_info = {
                             "habilitada": True,
+                            "motor": "prueba_vision_hu_v2",
                             "estado": vm_st.get("state", "INACTIVO"),
                             "ultima_captura": vm_st.get("last_capture", ""),
                             "ultimo_error": vm_st.get("last_error", ""),
@@ -441,7 +414,7 @@ class HMIImageServer:
                         "movil_actualizada": mobile_ready,
                         "movil_error": owner.mobile.get_error()
                         if owner.mobile
-                        else "Configura --mobile-usb/--mobile-csi o vision_system/config.json",
+                        else "Configura --mobile-usb o --mobile-csi",
                         "vision": vision_info,
                         "endpoints": ["/fija.jpg", "/movil.jpg", "/estado"],
                     }

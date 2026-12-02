@@ -21,7 +21,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-SERVER_IP    = "172.31.49.30"
+SERVER_IP    = "172.32.227.240"
 SERVER_PORT  = 2222
 MONITOR_PORT = 0  # 0 = conflict-free OS-assigned ephemeral UDP port
 BUF_SIZE     = 2048
@@ -319,12 +319,13 @@ class RoverControlClient:
         print("    AUTO <x1> <y1> [x2 y2] [x3 y3] Ej: AUTO 0.4 0.3 0.8 0.6 1.1 0.3 (máx 3 waypoints)")
         print("    META <x1> <y1> [x2 y2] [x3 y3] Ej: META 1.50 0.60 (actualiza meta/ruta en AUTO)")
         print("-" * 74)
-        print("  Sistema de Visión (Cámara móvil del brazo — vision_system):")
-        print("    AJUSTAR                       Centra marcador naranja y verifica estabilidad")
-        print("    CAPTURAR                      Guarda foto y CSV (21 cols) tras [VISION] LISTO")
+        print("  Sistema de Visión (Cámara móvil del brazo — Hu v2):")
+        print("    CAPTURAR                      Captura foto + CSV directo (Hu, figura, IMU, US, Temp, LDR)")
+        print("    AJUSTAR                       Centra el marcador naranja en la cámara (opcional)")
+        print("    PLANTILLA <1-4>               Guarda plantilla (1:Cuadrado 2:Triangulo 3:Irr1 4:Irr2)")
+        print("    RECARGAR_PLANTILLAS           Recarga las plantillas PNG desde disco")
         print("    CANCELAR                      Cancela visión y envía paro ALTO al ESP32")
-        print("    VISION_ESTADO                 Consulta estado, figura y error de visión")
-        print("    Flujo: detener rover -> AJUSTAR -> esperar [VISION] LISTO -> CAPTURAR")
+        print("    VISION_ESTADO                 Consulta estado, figura, plantillas y última captura")
         print("-" * 74)
         print("    AYUDA                         Muestra esta ayuda (alias: HELP, h)")
         print("    SALIR                         Detiene el rover y cierra el cliente (alias: QUIT, q)")
@@ -424,10 +425,10 @@ class RoverControlClient:
         self._print_help()
         print(f"  Conectado hacia Raspberry Pi -> {self._server_addr[0]}:{self._server_addr[1]}")
         if self._server_addr[1] == 2223:
-            print("  Modo visión independiente (UDP 2223): usa MANU, BRAZO, AJUSTAR, CAPTURAR, CANCELAR, VISION_ESTADO.")
+            print("  Modo visión independiente (UDP 2223): usa MANU, BRAZO, CAPTURAR, AJUSTAR, PLANTILLA, CANCELAR.")
         else:
             print("  Modo inicial: MANU (escribe AUTO para navegación autónoma con cámara ArUco)")
-            print("  Comandos de visión disponibles: AJUSTAR, CAPTURAR, CANCELAR, VISION_ESTADO")
+            print("  Comandos de visión disponibles: CAPTURAR (directo), AJUSTAR, PLANTILLA <1-4>, CANCELAR, VISION_ESTADO")
         print("  (Las respuestas de la Raspberry Pi se muestran en la 2da terminal)\n")
 
         try:

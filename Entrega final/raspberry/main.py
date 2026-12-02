@@ -3,8 +3,8 @@
 raspberry/main.py — Orquestador principal del rover (Entrega final).
 
 Conserva el control original UART + UDP:2222 + ArUco TCP:6000.
-Integra el hub de cámara móvil del brazo con vision_system y snapshots HTTP
-para visualizar la cámara inferior USB y la del brazo en laptop/main.py.
+Integra el hub de cámara móvil del brazo con vision_hu (prueba_vision_hu_v2)
+y snapshots HTTP para visualizar la cámara inferior USB y la del brazo en laptop/main.py.
 """
 import argparse
 import sys
@@ -24,8 +24,6 @@ def resolve_camera_sources(
     fixed_usb=_DEFAULT,
     mobile_usb=_DEFAULT,
     mobile_csi=None,
-    *,
-    configured_reader=None,
 ):
     """Resuelve las fuentes de cámara fija y móvil aplicando defaults persistentes si no se especifican."""
     if fixed_usb is _DEFAULT:
@@ -44,24 +42,7 @@ def resolve_camera_sources(
     elif mobile_usb is not _DEFAULT:
         resolved_mobile_usb, resolved_mobile_csi = mobile_usb, None
     else:
-        cfg_usb, cfg_csi = None, None
-        reader = configured_reader
-        if reader is None:
-            try:
-                from vision_system.config import read_configured_camera
-
-                reader = read_configured_camera
-            except Exception:
-                reader = None
-        if reader is not None:
-            try:
-                cfg_usb, cfg_csi = reader()
-            except Exception:
-                cfg_usb, cfg_csi = None, None
-        if cfg_usb is not None or cfg_csi is not None:
-            resolved_mobile_usb, resolved_mobile_csi = cfg_usb, cfg_csi
-        else:
-            resolved_mobile_usb, resolved_mobile_csi = DEFAULT_MOBILE_USB, None
+        resolved_mobile_usb, resolved_mobile_csi = DEFAULT_MOBILE_USB, None
 
     return resolved_fixed, resolved_mobile_usb, resolved_mobile_csi
 
@@ -102,11 +83,20 @@ class RoverApplication:
             camera_port=camera_port,
         )
 
-        camera_override = (
+        camera_source = (
             ("usb", mobile_usb)
             if mobile_usb is not None
             else (("csi", mobile_csi) if mobile_csi is not None else None)
         )
+
+        detector = None
+        if self.enable_vision:
+            try:
+                from vision_hu.detector import HuShapeDetector
+
+                detector = HuShapeDetector()
+            except Exception as exc:
+                print(f"[VISION] Detector Hu v2 no disponible: {exc}")
 
         self.arm_hub = None
         if not no_hmi and (mobile_usb is not None or mobile_csi is not None):
@@ -114,26 +104,31 @@ class RoverApplication:
                 usb=mobile_usb,
                 csi=mobile_csi,
                 vision_enabled=self.enable_vision,
+                detector=detector,
             )
 
         self.vision_manager = None
         if self.enable_vision:
             try:
-                from vision_system.manager import VisionManager
+                from vision_hu.manager import HuVisionManager
 
-                self.vision_manager = VisionManager(
+                self.vision_manager = HuVisionManager(
                     self.controller,
                     notify=self.server.send_udp,
                     frame_provider=self.arm_hub.wait_next_raw_frame
                     if self.arm_hub is not None
                     else None,
-                    camera_override=camera_override,
+                    snapshot_provider=self.arm_hub.get_latest_snapshot
+                    if self.arm_hub is not None
+                    else None,
+                    detector=detector,
+                    camera_source=camera_source,
                 )
                 self.server.set_vision_manager(self.vision_manager)
                 if self.arm_hub is not None:
                     self.arm_hub.set_vision_manager(self.vision_manager)
             except Exception as exc:
-                print(f"[VISION] Módulo de visión no disponible: {exc}")
+                print(f"[VISION] Módulo de visión Hu v2 no disponible: {exc}")
 
         self.hmi = None
         if not no_hmi:
@@ -152,7 +147,7 @@ class RoverApplication:
                 print("[HMI] El control del rover seguirá funcionando sin imágenes.")
                 self.arm_hub = None
                 if self.vision_manager is not None:
-                    self.vision_manager.set_frame_provider(None, camera_override)
+                    self.vision_manager.set_providers(None, None, camera_source)
 
     def run(self):
         cam_desc = (
@@ -160,10 +155,10 @@ class RoverApplication:
             if self.mobile_usb is not None
             else (f"CSI ({self.mobile_csi})" if self.mobile_csi is not None else "sin configurar")
         )
-        vis_desc = "ACTIVA (AJUSTAR/CAPTURAR)" if self.vision_manager else "INACTIVA"
+        vis_desc = "Hu v2 (AJUSTAR / CAPTURAR directo)" if self.vision_manager else "INACTIVA"
         print("=" * 68)
         print("  ROVER CONTROL SYSTEM — RASPBERRY PI 5 (Entrega Final)")
-        print("  ESP32 DevKit | GY-511 | 2x HC-SR04 | Brazo 2 GDL")
+        print("  ESP32 DevKit | GY-511 | 2x HC-SR04 | Temp/LDR | Brazo 2 GDL")
         print(f"  Navegación: MANU / AUTO | ArUco TCP:{self.server.camera_port} + A*")
         print(f"  Cámara fija inferior: {self.fixed_usb or 'sin configurar'}")
         print(f"  Cámara móvil: {cam_desc} | Visión: {vis_desc}")
@@ -181,7 +176,6 @@ class RoverApplication:
         except KeyboardInterrupt:
             print("\n[MAIN] Interrupción detectada. Deteniendo rover...")
         finally:
-            # Prioridad: detener movimiento ANTES de cerrar servicios.
             try:
                 self.controller.execute_command("STOP")
             except Exception:
@@ -196,7 +190,7 @@ class RoverApplication:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Servidor del rover + visión móvil + HMI")
+    parser = argparse.ArgumentParser(description="Servidor del rover + visión Hu v2 + HMI")
     parser.add_argument("--udp-ip", default=UDP_IP)
     parser.add_argument("--udp-port", type=int, default=UDP_PORT)
     parser.add_argument("--camera-port", type=int, default=CAMERA_TCP_PORT)

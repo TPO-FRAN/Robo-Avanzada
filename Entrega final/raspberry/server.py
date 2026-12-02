@@ -39,7 +39,8 @@ _MANUAL_DRIVE_VERBS = frozenset({
     "GIROD", "GIROI",
 })
 _VISION_SAFE_VERBS = frozenset({
-    "AJUSTAR", "CAPTURAR", "CANCELAR", "VISION_ESTADO", "ESTADO", "STATUS", "PING",
+    "AJUSTAR", "CAPTURAR", "CANCELAR", "VISION_ESTADO",
+    "PLANTILLA", "RECARGAR_PLANTILLAS", "ESTADO", "STATUS", "PING",
 })
 
 
@@ -394,7 +395,7 @@ class UDPRoverServer:
                     )
                     reply = f"Conectado al Rover (Raspberry Pi 5 lista | Modo={self.nav_mode} | {cam_str}{vision_str})"
                 elif self.vision_manager is not None and self.vision_manager.accepts_command(cmd):
-                    op = cmd.strip().upper()
+                    op = cmd.strip().split()[0].upper()
                     if op == "CANCELAR":
                         self.navigator.cancel(stop_rover=False)
                         with self._mode_lock:

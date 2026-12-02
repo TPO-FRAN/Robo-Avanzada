@@ -160,6 +160,7 @@ class RoverHMI:
         self.worker_statuses = {"fija": "Conectando...", "movil": "Conectando..."}
         self.http_camera_errors = {"fija": "", "movil": ""}
         self._http_connected = False
+        self._http_had_disconnect = False
         self.workers = {}
         self.vision_info_label = None
 
@@ -184,7 +185,7 @@ class RoverHMI:
         self.root.bind_all("<Escape>", self._emergency_shortcut)
         self._write_log("HMI iniciada. La terminal usa el cliente UDP original.", "info")
         self._write_log("Usa MANU para control manual; AUTO X Y para una meta en metros.", "info")
-        self._write_log("Visión del brazo: AJUSTAR -> esperar [VISION] LISTO -> CAPTURAR.", "info")
+        self._write_log("Visión Hu v2: CAPTURAR guarda foto+CSV directo (con Temp/LDR); AJUSTAR es opcional.", "info")
         self.command_entry.focus_set()
 
     def _build_ui(self, ip, udp_port):
@@ -208,7 +209,7 @@ class RoverHMI:
         camera_area.grid_rowconfigure(0, weight=1)
         for col, (key, title, subtitle) in enumerate((
             ("fija", "CÁMARA FIJA", "Vista inferior del rover · Cámara USB"),
-            ("movil", "CÁMARA MÓVIL · VISIÓN", "Brazo 2 GDL · HSV + Hu + Perceptrón"),
+            ("movil", "CÁMARA MÓVIL · VISIÓN", "Brazo 2 GDL · Hu + Geometría (v2)"),
         )):
             panel = tk.Frame(camera_area, bg=CARD, padx=10, pady=10)
             panel.grid(row=0, column=col, sticky="nsew", padx=(0, 8) if col == 0 else (8, 0))
@@ -370,8 +371,8 @@ class RoverHMI:
         self._write_log("Comandos: MANU | AUTO [X1 Y1 [X2 Y2] [X3 Y3]] | META X1 Y1 [X2 Y2] [X3 Y3] | "
                         "ADELANTE 40 | ATRAS 40 | GIRARD 30 | GIRARI 30 | GIROD 90 | GIROI 90 | "
                         "BRAZO 90 120 | BRAZOEXT | BRAZOH | ESTADO | ALTO | SALIR", "info")
-        self._write_log("Visión: AJUSTAR | CAPTURAR | CANCELAR | VISION_ESTADO "
-                        "(Flujo: detener rover -> AJUSTAR -> esperar [VISION] LISTO -> CAPTURAR).", "vision")
+        self._write_log("Visión Hu v2: CAPTURAR (foto + CSV directo con Temp/LDR, sin AJUSTAR previo) | "
+                        "AJUSTAR (opcional) | PLANTILLA <1-4> | RECARGAR_PLANTILLAS | CANCELAR | VISION_ESTADO.", "vision")
         self._write_log("AUTO sin coordenadas solo activa modo AUTO. "
                         "Para navegar hasta 3 waypoints: AUTO 0.4 0.3 0.8 0.6 1.1 0.3.", "info")
 
@@ -425,6 +426,8 @@ class RoverHMI:
 
     def _apply_http_status(self, payload: dict | None):
         if not isinstance(payload, dict):
+            if self._http_connected:
+                self._http_had_disconnect = True
             self._http_connected = False
             self.http_camera_errors["fija"] = ""
             self.http_camera_errors["movil"] = ""
@@ -436,10 +439,12 @@ class RoverHMI:
 
         if not self._http_connected:
             self._http_connected = True
-            try:
-                self.client.send_command("PING")
-            except Exception:
-                pass
+            if self._http_had_disconnect or not self.client._got_first_reply.is_set():
+                self._http_had_disconnect = False
+                try:
+                    self.client.send_command("PING")
+                except Exception:
+                    pass
 
         self.http_camera_errors["fija"] = str(payload.get("fija_error") or "")
         self.http_camera_errors["movil"] = str(payload.get("movil_error") or "")
@@ -454,17 +459,19 @@ class RoverHMI:
             self.vision_info_label.configure(text=f"Visión: {err}", fg=MUTED)
             return
 
-        modelo = "OK" if v.get("modelo_cargado") else "SIN_MODELO"
+        plantillas = v.get("plantillas", 0)
         ajuste = "AUTO" if v.get("ajuste_habilitado") else "MANUAL"
         estado = v.get("estado", "INACTIVO")
         if v.get("detectado"):
-            det = f"{v.get('figura_actual', '?')} ({float(v.get('area_px2', 0.0)):.0f} px²)"
+            score_val = v.get("score")
+            score_txt = f" | score={score_val:.2f}" if isinstance(score_val, (int, float)) else ""
+            det = f"{v.get('figura_actual', '?')} ({float(v.get('area_px2', 0.0)):.0f} px²{score_txt})"
             if v.get("centrado"):
                 det += " [CENTRADO]"
         else:
             det = "Sin marcador"
         captura = v.get("ultima_captura")
-        parts = [f"Modelo: {modelo}", f"Ajuste: {ajuste}", f"Detección: {det}"]
+        parts = [f"Plantillas: {plantillas}", f"Ajuste: {ajuste}", f"Detección: {det}"]
         if captura:
             parts.append(f"Última: {captura}")
         if v.get("ultimo_error"):

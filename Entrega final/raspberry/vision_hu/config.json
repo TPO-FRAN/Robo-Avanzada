@@ -1,0 +1,29 @@
+{
+  "hsv_low": [7, 85, 155],
+  "hsv_high": [18, 255, 255],
+  "min_area": 1200,
+  "kernel": 3,
+  "hu_weight": 0.45,
+  "geo_weight": 0.55,
+  "threshold": 1.30,
+  "margin": 0.08,
+  "history": 7,
+  "min_votes": 3,
+  "max_missing": 5,
+  "templates_dir": "shape_templates",
+  "adjust": {
+    "enabled": false,
+    "jacobian_px_per_degree": null,
+    "servo_limits": [[0, 180], [0, 180]],
+    "tolerance_x_px": 25,
+    "tolerance_y_px": 25,
+    "stable_frames": 7,
+    "timeout_s": 15.0,
+    "settle_s": 0.30,
+    "max_servo_step_deg": 2.0,
+    "gain": 0.45
+  },
+  "capture": {
+    "jpeg_quality": 95
+  }
+}

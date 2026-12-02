@@ -29,7 +29,7 @@
     - BRAZOEXT              / A <b> <e>   : Arm extend / target angles (0..180 deg)
     - BRAZOH                              : Arm home (90, 25 deg)
     - ALTO                  / X           : Immediate active brake stop + freeze arm
-    - ESTADO                / ?           : Telemetry query ([STATUS] 9-field CSV)
+    - ESTADO                / ?           : Telemetry query ([STATUS] 11-field CSV: adds temp_dC, ldr_dpct)
     - GIROD / GIROI <deg>   / G <ddeg>    : Closed-loop turn using GY-511 (0.1 deg units)
 
   Online Calibration Commands (Serial Monitor @ 115200):
@@ -289,6 +289,63 @@ public:
     }
     return c[2];
   }
+};
+
+// ── Class 1B: Environmental Sensors (LDR % + KY-013 NTC Temperature °C) ─────
+class EnvSensors {
+  const uint8_t _pinLdr;
+  const uint8_t _pinTemp;
+  int16_t       _tempFifo[5] = { 250, 250, 250, 250, 250 }; // 0.1 degC
+  uint16_t      _ldrFifo[5]  = { 0, 0, 0, 0, 0 };           // 0.1 % (0..1000)
+
+  template <typename T>
+  static T _median5(const T* src) {
+    T c[5] = { src[0], src[1], src[2], src[3], src[4] };
+    for (uint8_t i = 1; i < 5; i++) {
+      T k = c[i];
+      int8_t j = (int8_t)i - 1;
+      while (j >= 0 && c[j] > k) {
+        c[j + 1] = c[j];
+        j--;
+      }
+      c[j + 1] = k;
+    }
+    return c[2];
+  }
+
+public:
+  EnvSensors(uint8_t pinLdr, uint8_t pinTemp) : _pinLdr(pinLdr), _pinTemp(pinTemp) {}
+
+  void init() {
+    analogReadResolution(12);
+    analogSetPinAttenuation(_pinLdr,  ADC_11db);
+    analogSetPinAttenuation(_pinTemp, ADC_11db);
+    pinMode(_pinLdr,  INPUT);
+    pinMode(_pinTemp, INPUT);
+  }
+
+  void sample() {
+    int rawL = constrain(analogRead(_pinLdr), 0, 4095);
+    uint16_t dpct = (uint16_t)constrain((long)lroundf((rawL * 1000.0f) / 4095.0f), 0L, 1000L);
+    for (uint8_t i = 0; i < 4; i++) _ldrFifo[i] = _ldrFifo[i + 1];
+    _ldrFifo[4] = dpct;
+
+    int rawT = constrain(analogRead(_pinTemp), 1, 4094);
+    constexpr float R1 = 10000.0f;
+    constexpr float C1 = 0.001129148f;
+    constexpr float C2 = 0.000234125f;
+    constexpr float C3 = 0.0000000876741f;
+    float r2    = R1 * (4095.0f / (float)rawT - 1.0f);
+    float logR2 = logf(r2);
+    float tempK = 1.0f / (C1 + (C2 * logR2) + (C3 * logR2 * logR2 * logR2));
+    float tempC = tempK - 273.15f;
+    int16_t ddegC = (int16_t)constrain((long)lroundf(tempC * 10.0f), -400L, 1250L);
+    for (uint8_t i = 0; i < 4; i++) _tempFifo[i] = _tempFifo[i + 1];
+    _tempFifo[4] = ddegC;
+  }
+
+  int16_t  tempDdegC() const { return _median5(_tempFifo); }
+  uint16_t ldrDpct()   const { return _median5(_ldrFifo); }
 };
 
 // ── Class 2: GY-511 LSM303DLHC 2D Compass (DRDY + Median3 + Hard/Soft Iron) ─
@@ -1321,13 +1378,14 @@ enum Mode : uint8_t { M_IDLE = 0, M_DRIVE, M_GYRO, M_REV, M_CAL, M_CAL_IMU, M_TE
 
 static UltrasonicSensor us1(PIN_TRIG1, PIN_ECHO1, &g_ec1);
 static UltrasonicSensor us2(PIN_TRIG2, PIN_ECHO2, &g_ec2);
+static EnvSensors       envSensors(PIN_LDR, PIN_TEMP);
 static ImuSensor        imu;
 static HeadingHold      hdg;
 static TurnPid          turnPid;
 static Actuators        act;
 
 static Mode     mode          = M_IDLE;
-static uint32_t tUs = 0, tState = 0, tFallback = 0, tMaxTurn = 8000UL;
+static uint32_t tUs = 0, tEnv = 0, tState = 0, tFallback = 0, tMaxTurn = 8000UL;
 static int16_t  tgtTurnDdeg   = 0;
 static bool     turnRight     = true, toggleUs = false, obsLatched = false, rxOvf = false;
 static bool     testCsvActive = false;
@@ -1435,9 +1493,11 @@ static void printStatusTelemetry() {
   Serial.print(act.armE());       Serial.print(',');
   Serial.print(imu.yawDdeg());    Serial.print(',');
   Serial.print(imu.ok() ? 1 : 0); Serial.print(',');
-  Serial.print(us1.medianMm());   Serial.print(',');
-  Serial.print(us2.medianMm());   Serial.print(',');
-  Serial.println((uint8_t)mode);
+  Serial.print(us1.medianMm());        Serial.print(',');
+  Serial.print(us2.medianMm());        Serial.print(',');
+  Serial.print((uint8_t)mode);         Serial.print(',');
+  Serial.print(envSensors.tempDdegC()); Serial.print(',');
+  Serial.println(envSensors.ldrDpct());
 }
 
 static void handleOpcode(const char* cmd) {
@@ -1988,6 +2048,7 @@ void setup() {
   act.init();
   us1.init();
   us2.init();
+  envSensors.init();
   imu.init(true);
   if (!imu.ok()) {
     delay(30);
@@ -1996,7 +2057,7 @@ void setup() {
   hdg.init();
   turnPid.init();
 
-  // Pre-fill the 5-sample median FIFO of both HC-SR04 sensors
+  // Pre-fill the 5-sample median FIFO of both HC-SR04 and environmental sensors
   for (uint8_t i = 0; i < 5; i++) {
     us1.trigger();
     while (us1.busy()) us1.poll();
@@ -2004,6 +2065,8 @@ void setup() {
     us2.trigger();
     while (us2.busy()) us2.poll();
     delay(4);
+    envSensors.sample();
+    delay(2);
   }
 
   Serial.print(F("[READY] ESP32_ROVER|IMU=")); Serial.print(imu.ok() ? 1 : 0);
@@ -2114,6 +2177,10 @@ void loop() {
     if (!toggleUs) us1.trigger();
     else           us2.trigger();
     toggleUs = !toggleUs;
+  }
+  if (mode != M_GYRO && mode != M_CAL_IMU && (now - tEnv >= 100UL)) {
+    tEnv = now;
+    envSensors.sample();
   }
 
   if (newUs) {

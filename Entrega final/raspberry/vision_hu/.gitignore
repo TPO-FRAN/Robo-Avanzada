@@ -1,0 +1,5 @@
+capturas/
+capturas_prueba/
+resultados.csv
+__pycache__/
+*.pyc

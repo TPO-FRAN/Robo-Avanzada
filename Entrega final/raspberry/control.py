@@ -61,6 +61,8 @@ class RoverStatus:
     us1_cm: float = 400.0
     us2_cm: float = 400.0
     mode: int = 0
+    temperature_c: float | None = None
+    ldr_pct: float | None = None
 
 
 class ArduinoSerialInterface:
@@ -271,7 +273,7 @@ class ArduinoSerialInterface:
             self._cancel_sim_turn_timer()
             return "[ACK] X"
         if op == "?":
-            return f"[STATUS] 0,0,{ARM_BASE_HOME},{ARM_ELBOW_HOME},0,1,850,900,0"
+            return f"[STATUS] 0,0,{ARM_BASE_HOME},{ARM_ELBOW_HOME},0,1,850,900,0,245,650"
         if op == "A" and len(parts) == 3:
             return f"[ACK] A|{parts[1]}|{parts[2]}"
         if op == "W" and len(parts) == 3:
@@ -352,6 +354,44 @@ class RoverController:
 
     def stop(self):
         self._arduino.close()
+
+    @property
+    def is_hardware_connected(self) -> bool:
+        return bool(self._arduino.is_connected)
+
+    @staticmethod
+    def parse_status_line(uart_reply: str) -> RoverStatus | None:
+        """Parsea una trama `[STATUS]` de 9 campos (legado) o 11 campos (con Temp y LDR)."""
+        if not isinstance(uart_reply, str) or not uart_reply.startswith("[STATUS]"):
+            return None
+        raw_vals = uart_reply[8:].strip().split(",")
+        if len(raw_vals) not in (9, 11):
+            return None
+        try:
+            vals = [int(v.strip()) for v in raw_vals]
+        except ValueError:
+            return None
+        l_s, r_s, arm_b, arm_e, yaw_dd, imu_ok, us1_mm, us2_mm, mode_val = vals[:9]
+        temp_c = (vals[9] / 10.0) if len(vals) == 11 else None
+        ldr_pct = (vals[10] / 10.0) if len(vals) == 11 else None
+        return RoverStatus(
+            left_pct=l_s,
+            right_pct=r_s,
+            arm_base_deg=arm_b,
+            arm_elbow_deg=arm_e,
+            yaw_deg=yaw_dd / 10.0,
+            imu_connected=(imu_ok == 1),
+            us1_cm=us1_mm / 10.0,
+            us2_cm=us2_mm / 10.0,
+            mode=mode_val,
+            temperature_c=temp_c,
+            ldr_pct=ldr_pct,
+        )
+
+    def read_telemetry(self) -> RoverStatus | None:
+        """Consulta el opcode `?` en la ESP32 y retorna el RoverStatus parseado."""
+        reply = self._arduino.send_opcode("?")
+        return self.parse_status_line(reply)
 
     def flush_deferred_events(self):
         self._arduino.release_ack_and_flush_events()
@@ -593,21 +633,18 @@ class RoverController:
             return f"Acción ejecutada: {body}"
 
         if uart_reply.startswith("[STATUS]"):
-            raw_vals = uart_reply[8:].strip().split(",")
-            if len(raw_vals) == 9:
-                try:
-                    l_s, r_s, arm_b, arm_e, yaw_dd, imu_ok, us1_mm, us2_mm, _ = [
-                        int(v.strip()) for v in raw_vals
-                    ]
-                    imu_str = "OK" if imu_ok == 1 else "Simulado/Fallback"
-                    return (
-                        f"Estado Rover -> Ruedas(Izq={l_s}%, Der={r_s}%) | "
-                        f"Brazo(Base={arm_b}°, Codo={arm_e}°) | "
-                        f"IMU GY-511 Yaw={yaw_dd / 10.0:.1f}° ({imu_str}) | "
-                        f"US1={us1_mm / 10.0:.1f} cm, US2={us2_mm / 10.0:.1f} cm"
-                    )
-                except ValueError:
-                    pass
+            st = self.parse_status_line(uart_reply)
+            if st is not None:
+                imu_str = "OK" if st.imu_connected else "Simulado/Fallback"
+                env_str = ""
+                if st.temperature_c is not None and st.ldr_pct is not None:
+                    env_str = f" | Temp={st.temperature_c:.1f} °C, LDR={st.ldr_pct:.1f}%"
+                return (
+                    f"Estado Rover -> Ruedas(Izq={st.left_pct}%, Der={st.right_pct}%) | "
+                    f"Brazo(Base={st.arm_base_deg}°, Codo={st.arm_elbow_deg}°) | "
+                    f"IMU GY-511 Yaw={st.yaw_deg:.1f}° ({imu_str}) | "
+                    f"US1={st.us1_cm:.1f} cm, US2={st.us2_cm:.1f} cm{env_str}"
+                )
             return uart_reply
 
         return uart_reply

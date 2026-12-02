@@ -1,0 +1,159 @@
+"""Guardado atómico de fotografía y registro CSV (25 columnas con Temp y LDR) para vision_hu."""
+from __future__ import annotations
+
+import csv
+from datetime import datetime
+import os
+from pathlib import Path
+import uuid
+
+import cv2
+import numpy as np
+
+from .detector import PrimaryTarget
+
+BASE = Path(__file__).resolve().parent
+
+COLUMNS = [
+    "capture_id",
+    "timestamp",
+    "figura",
+    "clase_interna",
+    "score",
+    "runner_up",
+    "centroide_x",
+    "centroide_y",
+    "area_px2",
+    "hu_1",
+    "hu_2",
+    "hu_3",
+    "hu_4",
+    "hu_5",
+    "hu_6",
+    "hu_7",
+    "imu_yaw_deg",
+    "ultrasonico_1_cm",
+    "ultrasonico_2_cm",
+    "temperatura_c",
+    "ldr_pct",
+    "brazo_base_deg",
+    "brazo_codo_deg",
+    "estado_ajuste",
+    "imagen_path",
+]
+
+
+def append_capture_csv(path: Path, row: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if set(row) != set(COLUMNS):
+        raise ValueError(
+            f"Columnas incorrectas, faltan: {set(COLUMNS) - set(row)}; sobran: {set(row) - set(COLUMNS)}"
+        )
+    if path.exists() and path.stat().st_size > 0:
+        with path.open("r", newline="", encoding="utf-8") as existing:
+            header = next(csv.reader(existing), [])
+        if header != COLUMNS:
+            raise ValueError(
+                f"Encabezados de {path.name} incompatibles (se esperaban {len(COLUMNS)} columnas). "
+                "Respalda y renombra el CSV anterior antes de continuar."
+            )
+    with path.open("a+", newline="", encoding="utf-8") as handle:
+        handle.seek(0, 2)
+        needs_header = handle.tell() == 0
+        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+        if needs_header:
+            writer.writeheader()
+        writer.writerow(row)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fmt_float(value: float | None, decimals: int = 2) -> str:
+    if value is None or not np.isfinite(value):
+        return ""
+    return f"{round(float(value), decimals)}"
+
+
+def save_capture(
+    frame_bgr: np.ndarray,
+    acquired_at: datetime,
+    target: PrimaryTarget | None,
+    telemetry,
+    *,
+    estado_ajuste: str = "DIRECTO",
+    folder: Path = BASE / "capturas",
+    csv_path: Path = BASE / "resultados.csv",
+    jpeg_quality: int = 95,
+) -> tuple[Path, dict]:
+    if acquired_at.tzinfo is None:
+        raise ValueError("El timestamp de adquisición debe llevar zona horaria")
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    id_value = f"CAP_{acquired_at:%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:6]}"
+    path = folder / f"{id_value}.jpg"
+    temp = folder / f"{id_value}.tmp.jpg"
+
+    ok, encoded = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
+    if not ok:
+        raise IOError("No se pudo codificar fotografía")
+    temp.write_bytes(encoded.tobytes())
+    temp.replace(path)
+
+    if target is not None:
+        figura = target.label
+        clase_interna = target.class_key or ""
+        score_str = _fmt_float(target.score, 4)
+        runner_str = _fmt_float(target.runner_up, 4)
+        cx_str = _fmt_float(target.cx, 2)
+        cy_str = _fmt_float(target.cy, 2)
+        area_str = _fmt_float(target.area_px2, 2)
+        hu_vals = {f"hu_{i}": f"{v:.15g}" for i, v in enumerate(target.hu[:7], start=1)}
+    else:
+        figura = "SIN_MARCADOR"
+        clase_interna = ""
+        score_str = ""
+        runner_str = ""
+        cx_str = ""
+        cy_str = ""
+        area_str = ""
+        hu_vals = {f"hu_{i}": "" for i in range(1, 8)}
+
+    yaw_val = getattr(telemetry, "yaw_deg", None) if telemetry is not None else None
+    us1_val = getattr(telemetry, "us1_cm", None) if telemetry is not None else None
+    us2_val = getattr(telemetry, "us2_cm", None) if telemetry is not None else None
+    temp_val = getattr(telemetry, "temperature_c", None) if telemetry is not None else None
+    ldr_val = getattr(telemetry, "ldr_pct", None) if telemetry is not None else None
+    base_val = getattr(telemetry, "arm_base_deg", None) if telemetry is not None else None
+    elbow_val = getattr(telemetry, "arm_elbow_deg", None) if telemetry is not None else None
+
+    row = {
+        "capture_id": id_value,
+        "timestamp": acquired_at.isoformat(timespec="milliseconds"),
+        "figura": figura,
+        "clase_interna": clase_interna,
+        "score": score_str,
+        "runner_up": runner_str,
+        "centroide_x": cx_str,
+        "centroide_y": cy_str,
+        "area_px2": area_str,
+        **hu_vals,
+        "imu_yaw_deg": "" if yaw_val is None else round(float(yaw_val), 2),
+        "ultrasonico_1_cm": "" if us1_val is None else round(float(us1_val), 2),
+        "ultrasonico_2_cm": "" if us2_val is None else round(float(us2_val), 2),
+        "temperatura_c": "" if temp_val is None else round(float(temp_val), 2),
+        "ldr_pct": "" if ldr_val is None else round(float(ldr_val), 2),
+        "brazo_base_deg": "" if base_val is None else int(base_val),
+        "brazo_codo_deg": "" if elbow_val is None else int(elbow_val),
+        "estado_ajuste": estado_ajuste,
+        "imagen_path": (Path("capturas") / path.name).as_posix(),
+    }
+
+    try:
+        append_capture_csv(csv_path, row)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+
+    return path, row
