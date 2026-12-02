@@ -22,6 +22,32 @@ def process(frame,cfg,cls):
     return features,classification,preview
 
 
+
+def letterbox_to_resolution(frame, width: int, height: int):
+    """Adapta una foto a la resolución del modelo SIN deformar la figura.
+
+    Mantiene la relación de aspecto; las franjas grises no activan el HSV naranja.
+    Solo se usa para --image, no modifica las cámaras ni los actuadores.
+    """
+    import numpy as np
+
+    h, w = frame.shape[:2]
+    if h <= 0 or w <= 0 or height <= 0 or width <= 0:
+        raise ValueError('Resolución de imagen inválida')
+    scale = min(width / w, height / h)
+    target_w = max(1, min(width, round(w * scale)))
+    target_h = max(1, min(height, round(h * scale)))
+    if (target_w, target_h) == (w, h):
+        resized = frame
+    else:
+        resized = cv2.resize(frame, (target_w, target_h),
+                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    canvas = np.full((height, width, 3), 180, dtype=frame.dtype)
+    x = (width - target_w) // 2
+    y = (height - target_h) // 2
+    canvas[y:y + target_h, x:x + target_w] = resized
+    return canvas
+
 def main():
     p=argparse.ArgumentParser()
     g=p.add_mutually_exclusive_group(required=True)
@@ -50,6 +76,8 @@ def main():
         frame=cv2.imread(str(args.image))
         if frame is None:
             raise SystemExit(f'No se pudo leer {args.image}')
+        frame = letterbox_to_resolution(frame, cfg.width, cfg.height)
+        print(f'[PRUEBA] Imagen ajustada sin deformar a {cfg.width}x{cfg.height}')
     else:
         with CamaraMovil(usb=cfg.usb,csi=cfg.csi,ancho=cfg.width,alto=cfg.height) as cam:
             frame=None
