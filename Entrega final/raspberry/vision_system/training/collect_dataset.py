@@ -45,7 +45,11 @@ def run(root:Path,out:Path):
             continue
         # Cada subcarpeta de sesión diferente debería llamarse nombre_figura_sesionxx,
         # o registra session_id explícito en el dataset para separar sesiones.
-        row={'label':label,'session_id':image_path.stem.split('_')[0], 'image_path':str(image_path)}
+        try:
+            image_ref=image_path.resolve().relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            image_ref=image_path.as_posix()
+        row={'label':label,'session_id':image_path.stem.split('_')[0], 'image_path':image_ref}
         row.update({k:f'{v:.16g}' for k,v in zip(FEATURE_NAMES,feat.raw_eight)})
         rows.append(row)
     out.parent.mkdir(parents=True,exist_ok=True)

@@ -38,6 +38,8 @@ def save_capture(frame, acquired_at: datetime, features, classification, telemet
         'imu_yaw_deg':telemetry.yaw_deg,
         'ultrasonico_1_cm':telemetry.us1_cm,
         'ultrasonico_2_cm':telemetry.us2_cm,
+        'temperatura_c': '' if telemetry.temperature_c is None else round(telemetry.temperature_c,2),
+        'ldr_pct': '' if telemetry.ldr_pct is None else round(telemetry.ldr_pct,2),
         'estado_ajuste':'LISTO',
         'imagen_path':(Path('capturas')/path.name).as_posix()
     }
