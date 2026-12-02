@@ -515,7 +515,7 @@ class AutonomousNavigator:
 
         # Error angular grande: giro diferencial en sitio antes de avanzar
         if abs(err_deg) > 25.0:
-            turn_spd = int(round(clamp(1.0 * abs(err_deg), 30.0, 55.0)))
+            turn_spd = int(round(clamp(1.0 * abs(err_deg), 60.0, 75.0)))
             if err_deg > 0.0:
                 # Objetivo a la izquierda (CCW): rueda izq atrás, der adelante
                 return (-turn_spd, turn_spd)
