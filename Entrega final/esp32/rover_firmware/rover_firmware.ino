@@ -107,9 +107,9 @@ constexpr int8_t   ZONA_MUERTA       = 5;    // |pct| below this stops wheel
 constexpr bool     HDG_DEFAULT_ENABLED = true;   // true = corrección activa al encender
 constexpr float    HDG_TOLERANCIA_DEG  = 0.30f;  // Tolerancia / umbral de corrección en grados (0.0..15.0)
 constexpr uint32_t HDG_LOCK_DELAY_MS   = 100UL;  // Espera inicial (ms) para asentamiento de corriente DC
-constexpr float    HDG_KP              = 6.00f;  // Ganancia proporcional (% diferencial por grado)
-constexpr float    HDG_KI              = 0.25f;  // Ganancia integral (%/(deg*s))
-constexpr float    HDG_KD              = 0.50f;  // Ganancia derivativa filtrada (amortigua sobrepaso)
+constexpr float    HDG_KP              = 10.747f; // Ganancia proporcional (% diferencial por grado)
+constexpr float    HDG_KI              = 49.898f; // Ganancia integral (%/(deg*s))
+constexpr float    HDG_KD              = 7.381f;  // Ganancia derivativa filtrada (amortigua sobrepaso)
 constexpr float    HDG_I_MAX           = 18.0f;  // Límite anti-windup del término integral (%)
 constexpr float    HDG_U_MAX           = 60.0f;  // Corrección diferencial máxima |Der - Izq| (%)
 constexpr float    HDG_MAX_ERR_DEG     = 60.0f;  // Tope de error angular procesado por seguridad (°)
@@ -164,8 +164,8 @@ constexpr MotorCal DEFAULT_MOTOR_CAL[NUM_WHEELS] = {
   // pinA,     pinB,     chA, chB, inv, minPct, maxPct
   { PIN_FL_A, PIN_FL_B, 0,   1,   0,   35,     100 }, // 0: FL (L298N Mini Left A)
   { PIN_RL_A, PIN_RL_B, 2,   3,   0,   35,     100 }, // 1: RL (L298N Mini Left B)
-  { PIN_FR_A, PIN_FR_B, 4,   5,   1,   35,      78 }, // 2: FR (L298N Mini Right A)
-  { PIN_RR_A, PIN_RR_B, 6,   7,   1,   35,      78 }  // 3: RR (L298N Mini Right B)
+  { PIN_FR_A, PIN_FR_B, 4,   5,   1,   35,      86 }, // 2: FR (L298N Mini Right A)
+  { PIN_RR_A, PIN_RR_B, 6,   7,   1,   35,      86 }  // 3: RR (L298N Mini Right B)
 };
 
 struct NvsMotorBlob {
@@ -714,9 +714,9 @@ public:
     if (len != sizeof(blob) || blob.magic != NVS_HDG_MAGIC || blob.version != NVS_HDG_VER ||
         blob.enabled > 1 ||
         !isfinite(blob.tolDeg) || blob.tolDeg < 0.0f || blob.tolDeg > 15.0f ||
-        !isfinite(blob.kp) || blob.kp < 0.0f || blob.kp > 20.0f ||
-        !isfinite(blob.ki) || blob.ki < 0.0f || blob.ki > 10.0f ||
-        !isfinite(blob.kd) || blob.kd < 0.0f || blob.kd > 5.0f) {
+        !isfinite(blob.kp) || blob.kp < 0.0f || blob.kp > 50.0f ||
+        !isfinite(blob.ki) || blob.ki < 0.0f || blob.ki > 100.0f ||
+        !isfinite(blob.kd) || blob.kd < 0.0f || blob.kd > 25.0f) {
       return false;
     }
     _enabled   = (blob.enabled != 0);
@@ -798,9 +798,9 @@ public:
   }
 
   void setGains(float kp, float ki, float kd) {
-    _kp       = constrain(kp, 0.0f, 20.0f);
-    _ki       = constrain(ki, 0.0f, 10.0f);
-    _kd       = constrain(kd, 0.0f, 5.0f);
+    _kp       = constrain(kp, 0.0f, 50.0f);
+    _ki       = constrain(ki, 0.0f, 100.0f);
+    _kd       = constrain(kd, 0.0f, 25.0f);
     _integral = 0.0f;
     _dFilt    = 0.0f;
   }
@@ -1485,9 +1485,9 @@ static void handleOpcode(const char* cmd) {
     float v[4];
     uint8_t n = parseFloats(cmd + 12, v, 4);
     if ((n == 3 || n == 4) &&
-        v[0] >= 0.0f && v[0] <= 20.0f &&
-        v[1] >= 0.0f && v[1] <= 10.0f &&
-        v[2] >= 0.0f && v[2] <= 5.0f &&
+        v[0] >= 0.0f && v[0] <= 50.0f &&
+        v[1] >= 0.0f && v[1] <= 100.0f &&
+        v[2] >= 0.0f && v[2] <= 25.0f &&
         (n == 3 || (v[3] >= 0.0f && v[3] <= 15.0f))) {
       hdg.setGains(v[0], v[1], v[2]);
       if (n == 4) hdg.setTolerance(v[3]);
@@ -1879,9 +1879,9 @@ static void handleOpcode(const char* cmd) {
       } else {
         float v[3];
         if (parseFloats(arg, v, 3) == 3 &&
-            v[0] >= 0.0f && v[0] <= 20.0f &&
-            v[1] >= 0.0f && v[1] <= 10.0f &&
-            v[2] >= 0.0f && v[2] <= 5.0f) {
+            v[0] >= 0.0f && v[0] <= 50.0f &&
+            v[1] >= 0.0f && v[1] <= 100.0f &&
+            v[2] >= 0.0f && v[2] <= 25.0f) {
           hdg.setGains(v[0], v[1], v[2]);
           Serial.print(F("[ACK] H|PID|"));
           Serial.print(hdg.kp(), 2); Serial.print('|');

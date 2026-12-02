@@ -1,4 +1,5 @@
 """Pruebas offline de integración entre vision_system, hmi_stream, server y laptop."""
+import importlib.util
 import json
 import socket
 import sys
@@ -280,6 +281,115 @@ class TestHMIVisionIntegration(unittest.TestCase):
             self.assertEqual(sent, ["CANCELAR"])
         finally:
             client.close()
+
+    def test_main_resolve_camera_sources_defaults_override_and_disable(self):
+        spec = importlib.util.spec_from_file_location("raspberry_main_mod", RASP_DIR / "main.py")
+        rasp_main = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(rasp_main)
+
+        self.assertEqual(
+            rasp_main.resolve_camera_sources(configured_reader=lambda: (None, None)),
+            (rasp_main.DEFAULT_FIXED_USB, rasp_main.DEFAULT_MOBILE_USB, None),
+        )
+        self.assertEqual(
+            rasp_main.resolve_camera_sources(
+                fixed_usb="/dev/video4",
+                mobile_usb="/dev/video6",
+                configured_reader=lambda: (None, None),
+            ),
+            ("/dev/video4", "/dev/video6", None),
+        )
+        self.assertEqual(
+            rasp_main.resolve_camera_sources(
+                mobile_csi=0,
+                configured_reader=lambda: (None, None),
+            ),
+            (rasp_main.DEFAULT_FIXED_USB, None, 0),
+        )
+        self.assertEqual(
+            rasp_main.resolve_camera_sources(
+                fixed_usb="none",
+                mobile_usb="off",
+                configured_reader=lambda: (None, None),
+            ),
+            (None, None, None),
+        )
+
+    def test_http_unplugged_cameras_report_errors_and_recover(self):
+        http_srv = HMIImageServer(
+            rover_udp_server=None,
+            ip="127.0.0.1",
+            port=0,
+            fixed_usb="/dev/v4l/by-id/fake-ugreen-missing",
+            mobile_usb="/dev/v4l/by-id/fake-arm-missing",
+        )
+        http_srv._thread.start()
+        opener = build_opener(ProxyHandler({}))
+        try:
+            base = f"http://127.0.0.1:{http_srv.port}"
+            for ep in ("/fija.jpg", "/movil.jpg"):
+                with self.assertRaises(HTTPError) as ctx:
+                    opener.open(Request(f"{base}{ep}"), timeout=2.0)
+                self.assertEqual(ctx.exception.code, 503)
+
+            with opener.open(Request(f"{base}/estado"), timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["fija_configurada"])
+                self.assertFalse(data["fija_conectada"])
+                self.assertTrue(data["fija_error"])
+                self.assertTrue(data["movil_configurada"])
+                self.assertFalse(data["movil_conectada"])
+                self.assertFalse(data["movil_actualizada"])
+                self.assertTrue(data["movil_error"])
+
+            raw = _make_orange_marker_frame()
+            ok, enc = cv2.imencode(".jpg", raw)
+            self.assertTrue(ok)
+            jpg = enc.tobytes()
+            http_srv.fixed._publish_raw_frame(raw, jpg)
+            http_srv.mobile._publish_raw_frame(raw, jpg)
+
+            with opener.open(Request(f"{base}/fija.jpg"), timeout=2.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), jpg)
+            with opener.open(Request(f"{base}/movil.jpg"), timeout=2.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), jpg)
+            with opener.open(Request(f"{base}/estado"), timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["fija_conectada"])
+                self.assertTrue(data["movil_conectada"])
+                self.assertTrue(data["movil_actualizada"])
+                self.assertEqual(data["fija_error"], "")
+                self.assertEqual(data["movil_error"], "")
+        finally:
+            if http_srv._thread.is_alive():
+                http_srv._http.shutdown()
+            http_srv._http.server_close()
+            if http_srv._thread.is_alive():
+                http_srv._thread.join(timeout=1.0)
+
+    def test_hmi_format_camera_status_shows_503_error_and_recovers(self):
+        spec = importlib.util.spec_from_file_location("laptop_hmi_main", LAPTOP_DIR / "main.py")
+        laptop_main = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(laptop_main)
+
+        text_503, color_503 = laptop_main.RoverHMI._format_camera_status(
+            "SIN VIDEO: esperando cámara",
+            "No se pudo abrir la cámara USB seleccionada",
+        )
+        self.assertIn("SIN VIDEO (503):", text_503)
+        self.assertIn("No se pudo abrir", text_503)
+        self.assertEqual(color_503, laptop_main.AMBER)
+
+        text_ok, color_ok = laptop_main.RoverHMI._format_camera_status(
+            "RECIBIENDO VIDEO",
+            "Error viejo",
+        )
+        self.assertEqual(text_ok, "RECIBIENDO VIDEO")
+        self.assertEqual(color_ok, laptop_main.TEAL)
 
 
 if __name__ == "__main__":

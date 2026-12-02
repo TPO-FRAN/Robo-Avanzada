@@ -14,6 +14,57 @@ from control import RoverController, SERIAL_PORT, BAUD_RATE
 from server import UDPRoverServer, UDP_IP, UDP_PORT, CAMERA_TCP_PORT
 from hmi_stream import ArmVisionCameraHub, HMIImageServer
 
+DEFAULT_FIXED_USB = "/dev/v4l/by-id/usb-Image+_UGREEN_Camera_4K_LL-0000000001-video-index0"
+DEFAULT_MOBILE_USB = "/dev/v4l/by-id/usb-BC-250219-ZW_USB_Camera_01.00.00-video-index0"
+_DEFAULT = object()
+_DISABLED_CAMERA_VALUES = frozenset({"", "none", "off", "false", "disabled", "no"})
+
+
+def resolve_camera_sources(
+    fixed_usb=_DEFAULT,
+    mobile_usb=_DEFAULT,
+    mobile_csi=None,
+    *,
+    configured_reader=None,
+):
+    """Resuelve las fuentes de cámara fija y móvil aplicando defaults persistentes si no se especifican."""
+    if fixed_usb is _DEFAULT:
+        resolved_fixed = DEFAULT_FIXED_USB
+    elif fixed_usb is None or str(fixed_usb).strip().lower() in _DISABLED_CAMERA_VALUES:
+        resolved_fixed = None
+    else:
+        resolved_fixed = fixed_usb
+
+    if mobile_csi is not None:
+        resolved_mobile_usb, resolved_mobile_csi = None, mobile_csi
+    elif mobile_usb is None or (
+        mobile_usb is not _DEFAULT and str(mobile_usb).strip().lower() in _DISABLED_CAMERA_VALUES
+    ):
+        resolved_mobile_usb, resolved_mobile_csi = None, None
+    elif mobile_usb is not _DEFAULT:
+        resolved_mobile_usb, resolved_mobile_csi = mobile_usb, None
+    else:
+        cfg_usb, cfg_csi = None, None
+        reader = configured_reader
+        if reader is None:
+            try:
+                from vision_system.config import read_configured_camera
+
+                reader = read_configured_camera
+            except Exception:
+                reader = None
+        if reader is not None:
+            try:
+                cfg_usb, cfg_csi = reader()
+            except Exception:
+                cfg_usb, cfg_csi = None, None
+        if cfg_usb is not None or cfg_csi is not None:
+            resolved_mobile_usb, resolved_mobile_csi = cfg_usb, cfg_csi
+        else:
+            resolved_mobile_usb, resolved_mobile_csi = DEFAULT_MOBILE_USB, None
+
+    return resolved_fixed, resolved_mobile_usb, resolved_mobile_csi
+
 
 class RoverApplication:
     def __init__(
@@ -25,22 +76,18 @@ class RoverApplication:
         baudrate: int = BAUD_RATE,
         hmi_ip: str = "0.0.0.0",
         hmi_port: int = 8080,
-        mobile_usb=None,
+        mobile_usb=_DEFAULT,
         mobile_csi=None,
         no_hmi: bool = False,
         enable_vision: bool = True,
-        fixed_usb=None,
+        fixed_usb=_DEFAULT,
     ):
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-        if mobile_usb is None and mobile_csi is None:
-            try:
-                from vision_system.config import read_configured_camera
-
-                mobile_usb, mobile_csi = read_configured_camera()
-            except Exception:
-                pass
+        fixed_usb, mobile_usb, mobile_csi = resolve_camera_sources(
+            fixed_usb, mobile_usb, mobile_csi
+        )
 
         self.fixed_usb = fixed_usb
         self.mobile_usb = mobile_usb
@@ -163,13 +210,22 @@ def main():
         action="store_true",
         help="Desactiva visión y overlay en la cámara del brazo (solo video crudo)",
     )
-    parser.add_argument("--fixed-usb", default=None,
-                        help="Ruta/índice USB de la cámara inferior, ej. /dev/video0")
+    parser.add_argument(
+        "--fixed-usb",
+        default=_DEFAULT,
+        help=(
+            f"Ruta/índice USB de la cámara inferior (por defecto UGREEN {DEFAULT_FIXED_USB}; "
+            "usa 'none' para desactivar)"
+        ),
+    )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         "--mobile-usb",
-        default=None,
-        help="Ruta/índice USB de cámara del brazo, ej. /dev/video0",
+        default=_DEFAULT,
+        help=(
+            f"Ruta/índice USB de cámara del brazo (por defecto {DEFAULT_MOBILE_USB}; "
+            "usa 'none' para desactivar)"
+        ),
     )
     source.add_argument(
         "--mobile-csi",

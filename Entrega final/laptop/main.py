@@ -9,6 +9,7 @@ Iniciar:  python main.py --ip 172.31.49.30
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import queue
@@ -97,7 +98,7 @@ class SnapshotWorker:
             except HTTPError as exc:
                 status = "SIN VIDEO: esperando cámara" if exc.code == 503 else f"HTTP {exc.code}"
                 delay = 0.5
-            except (URLError, TimeoutError, ConnectionError, OSError):
+            except (URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException):
                 status = "SIN CONEXIÓN: revisa Raspberry/puerto 8080"
                 delay = 0.8
             except Exception:
@@ -156,6 +157,9 @@ class RoverHMI:
         self.image_sizes = {}
         self.labels = {}
         self.camera_status = {}
+        self.worker_statuses = {"fija": "Conectando...", "movil": "Conectando..."}
+        self.http_camera_errors = {"fija": "", "movil": ""}
+        self._http_connected = False
         self.workers = {}
         self.vision_info_label = None
 
@@ -400,11 +404,49 @@ class RoverHMI:
             return "vision"
         return default_tag
 
-    def _apply_http_status(self, payload: dict | None):
-        if self.vision_info_label is None:
+    @staticmethod
+    def _format_camera_status(worker_status: str, http_error: str) -> tuple[str, str]:
+        if worker_status == "RECIBIENDO VIDEO":
+            return ("RECIBIENDO VIDEO", TEAL)
+        detail = (http_error or "").strip()
+        if worker_status.startswith("SIN VIDEO") and detail:
+            return (f"SIN VIDEO (503): {detail}", AMBER)
+        return (worker_status, AMBER)
+
+    def _update_camera_status_label(self, key: str):
+        label = self.camera_status.get(key)
+        if label is None:
             return
+        text, color = self._format_camera_status(
+            self.worker_statuses.get(key, "Conectando..."),
+            self.http_camera_errors.get(key, ""),
+        )
+        label.configure(text=text, fg=color)
+
+    def _apply_http_status(self, payload: dict | None):
         if not isinstance(payload, dict):
-            self.vision_info_label.configure(text="Visión: sin conexión con /estado HTTP", fg=AMBER)
+            self._http_connected = False
+            self.http_camera_errors["fija"] = ""
+            self.http_camera_errors["movil"] = ""
+            self._update_camera_status_label("fija")
+            self._update_camera_status_label("movil")
+            if self.vision_info_label is not None:
+                self.vision_info_label.configure(text="Visión: sin conexión con /estado HTTP", fg=AMBER)
+            return
+
+        if not self._http_connected:
+            self._http_connected = True
+            try:
+                self.client.send_command("PING")
+            except Exception:
+                pass
+
+        self.http_camera_errors["fija"] = str(payload.get("fija_error") or "")
+        self.http_camera_errors["movil"] = str(payload.get("movil_error") or "")
+        self._update_camera_status_label("fija")
+        self._update_camera_status_label("movil")
+
+        if self.vision_info_label is None:
             return
         v = payload.get("vision")
         if not isinstance(v, dict) or not v.get("habilitada"):
@@ -495,8 +537,8 @@ class RoverHMI:
             try:
                 while True:
                     status = worker.statuses.get_nowait()
-                    self.camera_status[key].configure(text=status,
-                        fg=TEAL if status == "RECIBIENDO VIDEO" else AMBER)
+                    self.worker_statuses[key] = status
+                    self._update_camera_status_label(key)
                     if status != "RECIBIENDO VIDEO":
                         # No dejar congelado un fotograma viejo como si fuera imagen en vivo.
                         self.last_images.pop(key, None)

@@ -31,26 +31,29 @@ class ArmVisionCameraHub:
         vision_manager=None,
         swap_rb: bool = False,
         config_path=None,
+        label: str = "MÓVIL",
     ):
         self.usb, self.csi = usb, csi
         self.width, self.height = width, height
         self.vision_enabled = bool(vision_enabled)
         self.swap_rb = bool(swap_rb)
         self.config_path = Path(config_path) if config_path is not None else None
+        self.label = str(label)
         self._vision_manager = vision_manager
 
         self._frame = None
         self._timestamp = 0.0
         self._raw_frame = None
         self._raw_ts = 0.0
-        self._error = "Cámara todavía no iniciada"
+        self._error = f"Cámara {self.label.lower()} todavía no iniciada"
 
         self._lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._started = False
+        thread_name = "HMIFixedCamera" if self.label.upper() == "FIJA" else "HMIArmVisionCamera"
         self._thread = threading.Thread(
-            target=self._capture_loop, name="HMIArmVisionCamera", daemon=True
+            target=self._capture_loop, name=thread_name, daemon=True
         )
         self._vision_status = {
             "habilitada": self.vision_enabled,
@@ -254,6 +257,8 @@ class ArmVisionCameraHub:
                 with self._lock:
                     self._vision_status["ultimo_error"] = f"Visión en modo crudo: {exc}"
 
+        last_logged_error = None
+        was_connected = False
         while not self._stop.is_set():
             try:
                 with CamaraMovil(
@@ -264,6 +269,10 @@ class ArmVisionCameraHub:
                 ) as camera:
                     with self._lock:
                         self._error = ""
+                    if not was_connected or last_logged_error is not None:
+                        print(f"[HMI {self.label}] Cámara conectada.")
+                    was_connected = True
+                    last_logged_error = None
                     while not self._stop.is_set():
                         frame = camera.leer()
                         # Picamera2 en RGB888 ya entrega orden BGR para OpenCV;
@@ -314,13 +323,17 @@ class ArmVisionCameraHub:
                         # Limita codificación para dejar CPU disponible al control A*.
                         self._stop.wait(0.08)
             except Exception as exc:
+                err_msg = str(exc)
                 with self._lock:
                     self._frame = None
                     self._raw_frame = None
-                    self._error = str(exc)
+                    self._error = err_msg
                 with self._frame_cond:
                     self._frame_cond.notify_all()
-                print(f"[HMI MÓVIL] {exc}. Reintentando...")
+                if err_msg != last_logged_error:
+                    print(f"[HMI {self.label}] {err_msg}. Reintentando en segundo plano...")
+                    last_logged_error = err_msg
+                was_connected = False
                 self._stop.wait(2.0)
 
 
@@ -368,7 +381,7 @@ class HMIImageServer:
             if usb_path(fixed_usb) == usb_path(mobile_source):
                 raise ValueError("Las cámaras fija y móvil deben usar dispositivos USB distintos.")
         self.fixed = (
-            ArmVisionCameraHub(usb=fixed_usb, vision_enabled=False)
+            ArmVisionCameraHub(usb=fixed_usb, vision_enabled=False, label="FIJA")
             if fixed_usb is not None else None
         )
 
@@ -413,6 +426,7 @@ class HMIImageServer:
                         vision_info = {"habilitada": False, "estado": "NO_CONFIGURADA"}
 
                     fixed_ready = owner._fixed_image() is not None
+                    mobile_ready = (owner.mobile.get_jpeg() is not None) if owner.mobile else False
                     result = {
                         "fija_configurada": owner.fixed is not None,
                         "fija_conectada": fixed_ready,
@@ -421,6 +435,8 @@ class HMIImageServer:
                         "aruco_conectada": bool(pose.get("connected")),
                         "aruco_actualizada": pose.get("age_s", 999.0) < 2.0,
                         "movil_configurada": owner.mobile is not None,
+                        "movil_conectada": mobile_ready,
+                        "movil_actualizada": mobile_ready,
                         "movil_error": owner.mobile.get_error()
                         if owner.mobile
                         else "Configura --mobile-usb/--mobile-csi o vision_system/config.json",
