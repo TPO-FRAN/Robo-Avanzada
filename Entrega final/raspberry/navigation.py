@@ -15,7 +15,7 @@ Descripción general de funcionamiento:
   3. Seguimiento en lazo cerrado (`AutonomousNavigator`):
      - Ejecuta un hilo dedicado a 10 Hz que lee la pose más reciente desde `server.py`, sigue cada
        waypoint con control diferencial (`W <l> <r>`) vía `control.py`, se detiene (`X`) al entrar
-       en el radio objetivo (`<= 0.20 m`), ante pérdida del marcador ArUco (`> 0.5 s`), o ante
+       en el radio objetivo (`<= 0.05 m`), ante pérdida del marcador ArUco (`> 0.5 s`), o ante
        cambio a `MANU` / `ALTO`, y pausa/replanifica ante eventos ultrasónicos `OBS` -> `CLR`.
 """
 import heapq
@@ -36,7 +36,12 @@ DEFAULT_CELL_SIZE_M   = 0.20   # Tamaño de cada celda cuadrada (metros)
 DEFAULT_OBSTACLES: list[tuple[int, int]] = []
 
 ARUCO_YAW_OFFSET_DEG = 0.0     # Ajuste de montaje del marcador ArUco respecto al frente del rover
+<<<<<<< HEAD
 GOAL_TOLERANCE_M     = 0.01    # Radio de llegada (20 cm, equivalente a Pruebas.py)
+=======
+GOAL_TOLERANCE_M     = 0.05    # Radio de llegada a la meta (5 cm)
+GOAL_SLOWDOWN_M      = 0.35    # Distancia a partir de la cual se reduce el avance
+>>>>>>> 33a9f28c8b11c7abf7813b7ef2f94c6fd691c35f
 WAYPOINT_TOLERANCE_M = 0.15    # Radio para avanzar al siguiente waypoint intermedio
 POSE_TIMEOUT_S       = 0.50    # Tiempo máximo sin detección válida antes de frenar
 CONTROL_HZ           = 10.0    # Frecuencia del lazo de control visual autónomo
@@ -434,11 +439,12 @@ class AutonomousNavigator:
             # Objetivo a la derecha (CW): rueda izq adelante, der atrás
             return (turn_spd, -turn_spd)
 
-        # Error pequeño/moderado: avance con corrección proporcional
-        base_spd = 30 if dist_goal_m < 0.35 else 40
-        diff = int(round(clamp(0.8 * err_deg, -25.0, 25.0)))
-        left_pct = int(clamp(base_spd - diff, 15.0, 60.0))
-        right_pct = int(clamp(base_spd + diff, 15.0, 60.0))
+        # Reducir avance y corrección de rumbo juntos al acercarse a la meta.
+        factor = clamp(dist_goal_m / GOAL_SLOWDOWN_M, 0.0, 1.0)
+        base_spd = 15.0 + 25.0 * factor
+        diff = 0.8 * err_deg * (base_spd / 40.0)
+        left_pct = round(clamp(base_spd - diff, 10.0, 60.0))
+        right_pct = round(clamp(base_spd + diff, 10.0, 60.0))
         return (left_pct, right_pct)
 
     def _navigation_loop(

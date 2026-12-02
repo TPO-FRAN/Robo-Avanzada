@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """HMI única para Robo-Avanzada: 2 cámaras + terminal UDP integrada.
 
 Usa exactamente el cliente existente (RoverControlClient de client.py) sin
