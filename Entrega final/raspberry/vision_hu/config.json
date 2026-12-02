@@ -12,16 +12,16 @@
   "max_missing": 5,
   "templates_dir": "shape_templates",
   "adjust": {
-    "enabled": false,
-    "jacobian_px_per_degree": null,
+    "enabled": true,
+    "jacobian_px_per_degree": [[8.0, 0.0], [0.0, 8.0]],
     "servo_limits": [[0, 180], [0, 180]],
     "tolerance_x_px": 25,
     "tolerance_y_px": 25,
     "stable_frames": 7,
     "timeout_s": 15.0,
-    "settle_s": 0.30,
-    "max_servo_step_deg": 2.0,
-    "gain": 0.45
+    "settle_s": 0.25,
+    "max_servo_step_deg": 5.0,
+    "gain": 0.50
   },
   "capture": {
     "jpeg_quality": 95

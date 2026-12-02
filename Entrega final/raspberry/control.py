@@ -137,6 +137,8 @@ class ArduinoSerialInterface:
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
         self._sim_turn_timer: threading.Timer | None = None
+        self._sim_arm_b = ARM_BASE_HOME
+        self._sim_arm_e = ARM_ELBOW_HOME
 
         self._order_lock = threading.Lock()
         self._awaiting_cmd_reply = False
@@ -319,9 +321,11 @@ class ArduinoSerialInterface:
             self._cancel_sim_turn_timer()
             return "[ACK] X"
         if op == "?":
-            return f"[STATUS] 0,0,{ARM_BASE_HOME},{ARM_ELBOW_HOME},0,1,850,900,0,245,650"
+            return f"[STATUS] 0,0,{self._sim_arm_b},{self._sim_arm_e},0,1,850,900,0,245,650"
         if op == "A" and len(parts) == 3:
-            return f"[ACK] A|{parts[1]}|{parts[2]}"
+            self._sim_arm_b = max(0, min(180, int(parts[1])))
+            self._sim_arm_e = max(0, min(180, int(parts[2])))
+            return f"[ACK] A|{self._sim_arm_b}|{self._sim_arm_e}"
         if op == "W" and len(parts) == 3:
             self._cancel_sim_turn_timer()
             return f"[ACK] W|{parts[1]}|{parts[2]}"

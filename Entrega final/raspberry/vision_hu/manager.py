@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+import math
 from pathlib import Path
 import threading
 import time
@@ -32,6 +33,7 @@ def calculate_servo_target(
     limits=((0, 180), (0, 180)),
     max_step: float = 2.0,
     gain: float = 0.45,
+    tolerance: tuple[int, int] = (0, 0),
 ) -> tuple[int, int]:
     if jacobian is None:
         raise RuntimeError("Falta calibración del Jacobiano px/grado: no se moverán servos")
@@ -39,16 +41,24 @@ def calculate_servo_target(
     if J.shape != (2, 2) or not np.isfinite(J).all() or np.linalg.cond(J) > 100:
         raise RuntimeError("Jacobiano visual singular o mal condicionado; calibrar antes de AJUSTAR")
     h, w = image_shape[:2]
-    error = np.array([center_xy[0] - w / 2.0, center_xy[1] - h / 2.0], dtype=np.float64)
+    tol_x, tol_y = tolerance
+    dx = center_xy[0] - w / 2.0
+    dy = center_xy[1] - h / 2.0
+    if abs(dx) <= tol_x:
+        dx = 0.0
+    if abs(dy) <= tol_y:
+        dy = 0.0
+    error = np.array([dx, dy], dtype=np.float64)
     correction = -gain * np.linalg.solve(J, error)
     correction = np.clip(correction, -abs(max_step), abs(max_step))
     angles = []
-    for current, delta, limit in zip(current_angles, correction, limits):
-        requested = int(round(current + delta))
+    for idx, (current, delta, limit) in enumerate(zip(current_angles, correction, limits)):
+        step = float(delta)
+        if abs(step) > 1e-6 and abs(step) < 1.0:
+            step = math.copysign(1.0, step)
+        requested = int(round(current + step))
         bounded = max(int(limit[0]), min(int(limit[1]), requested))
         angles.append(bounded)
-    if tuple(angles) == tuple(current_angles):
-        raise RuntimeError("Corrección menor a resolución del servo o límite alcanzado")
     return tuple(angles)
 
 
@@ -59,6 +69,9 @@ class _SharedCameraView:
         self._provider = provider
         self._timeout = timeout
         self._last_ts = 0.0
+
+    def discard_until_now(self) -> None:
+        self._last_ts = time.monotonic()
 
     def __enter__(self):
         return self
@@ -175,6 +188,31 @@ class HuVisionManager:
             return candidate.read_bytes()
         except OSError:
             return None
+
+    def get_live_detection_summary(self) -> str:
+        """Resume la figura actualmente visible por la cámara móvil para el comando ESTADO."""
+        snap = None
+        if self._snapshot_provider is not None:
+            try:
+                snap = self._snapshot_provider(max_age_s=2.0)
+            except Exception:
+                snap = None
+        if snap is None:
+            return "Cámara móvil=Sin señal"
+        frame, analysis, _ = snap
+        if analysis is None and frame is not None:
+            try:
+                analysis = self.detector.analyze(frame, update_tracker=False)
+            except Exception:
+                return "Cámara móvil=Sin señal"
+        primary = analysis.primary if analysis is not None else None
+        if primary is None:
+            return "Cámara móvil=Sin figura en vista"
+        pos_txt = "centrada" if primary.centered else "sin centrar"
+        if primary.confirmed:
+            return f"Cámara móvil={primary.label} ({pos_txt}, score={primary.score:.2f})"
+        pos_obj = "centrado" if primary.centered else "sin centrar"
+        return f"Cámara móvil=Objeto naranja sin identificar ({pos_obj})"
 
     def _publish(self, message: str, address) -> None:
         try:
@@ -308,11 +346,21 @@ class HuVisionManager:
         last_label = ""
         last_dx = 0.0
         last_dy = 0.0
+        ever_detected = False
+        last_angles: tuple[int, int] | None = None
         try:
             cfg = self.detector.cfg
             n_stable = 0
             deadline = time.monotonic() + cfg.timeout_s
             local_tracker = TemporalTracker(cfg.history, cfg.min_votes, cfg.max_missing)
+            active_J = (
+                np.array(cfg.jacobian, dtype=np.float64)
+                if cfg.jacobian is not None
+                else None
+            )
+            flipped = [False, False]
+            last_cmd: tuple[float, float, int, int] | None = None
+
             with self._open_camera() as camera:
                 while not self._cancel.is_set() and time.monotonic() < deadline:
                     frame = camera.leer()
@@ -322,7 +370,9 @@ class HuVisionManager:
                     target = analysis.primary
                     if target is None:
                         n_stable = 0
+                        last_cmd = None
                         continue
+                    ever_detected = True
                     h, w = frame.shape[:2]
                     last_dx = target.cx - w / 2.0
                     last_dy = target.cy - h / 2.0
@@ -330,25 +380,55 @@ class HuVisionManager:
                     if target.centered:
                         n_stable = n_stable + 1 if label == last_label else 1
                         last_label = label
+                        last_cmd = None
                         if n_stable >= cfg.stable_frames:
                             success = True
                             break
                         continue
                     n_stable = 0
                     last_label = label
-                    if cfg.adjust_enabled and cfg.jacobian is not None:
+                    if cfg.adjust_enabled and active_J is not None:
+                        if (
+                            last_cmd is not None
+                            and active_J[0, 1] == 0.0
+                            and active_J[1, 0] == 0.0
+                        ):
+                            prev_dx, prev_dy, delta_b, delta_e = last_cmd
+                            if (
+                                abs(delta_b) >= 1
+                                and not flipped[0]
+                                and abs(last_dx) > abs(prev_dx) + 8.0
+                            ):
+                                active_J[0, 0] = -active_J[0, 0]
+                                flipped[0] = True
+                            if (
+                                abs(delta_e) >= 1
+                                and not flipped[1]
+                                and abs(last_dy) > abs(prev_dy) + 8.0
+                            ):
+                                active_J[1, 1] = -active_J[1, 1]
+                                flipped[1] = True
+
                         telemetry = self.controller.read_telemetry()
                         if telemetry is None:
                             raise RuntimeError("No se pudo leer ángulos actuales del brazo desde ESP32")
+                        cur_angles = (telemetry.arm_base_deg, telemetry.arm_elbow_deg)
                         next_angles = calculate_servo_target(
                             (target.cx, target.cy),
                             frame.shape,
-                            (telemetry.arm_base_deg, telemetry.arm_elbow_deg),
-                            cfg.jacobian,
+                            cur_angles,
+                            active_J,
                             cfg.servo_limits,
                             cfg.max_servo_step_deg,
                             cfg.gain,
+                            tolerance=(cfg.tolerance_x, cfg.tolerance_y),
                         )
+                        if next_angles == cur_angles:
+                            raise RuntimeError(
+                                f"Límite del brazo alcanzado sin centrar "
+                                f"(base={next_angles[0]}°, codo={next_angles[1]}°, "
+                                f"dx={last_dx:+.0f}, dy={last_dy:+.0f} px)"
+                            )
                         if self._cancel.is_set():
                             break
                         reply = self.controller.execute_command(
@@ -356,7 +436,16 @@ class HuVisionManager:
                         )
                         if reply.startswith("[ERROR]"):
                             raise RuntimeError(reply)
+                        last_cmd = (
+                            last_dx,
+                            last_dy,
+                            next_angles[0] - cur_angles[0],
+                            next_angles[1] - cur_angles[1],
+                        )
+                        last_angles = next_angles
                         self._cancel.wait(cfg.settle_s)
+                        if hasattr(camera, "discard_until_now"):
+                            camera.discard_until_now()
                     else:
                         self._cancel.wait(0.08)
 
@@ -370,17 +459,28 @@ class HuVisionManager:
                     self.last_error = ""
                 else:
                     self.state = VisionState.ERROR
-                    if not cfg.adjust_enabled:
+                    if not ever_detected:
+                        self.last_error = (
+                            "No se detectó marcador naranja en la cámara móvil dentro del tiempo máximo"
+                        )
+                    elif not cfg.adjust_enabled:
                         self.last_error = (
                             f"Marcador sin centrar (dx={last_dx:+.0f}, dy={last_dy:+.0f} px; "
                             "ajuste auto deshabilitado; puedes usar CAPTURAR directo)"
                         )
                     else:
-                        self.last_error = "Tiempo máximo o marcador perdido sin alcanzar tolerancia"
+                        self.last_error = (
+                            f"Tiempo máximo sin centrar (dx={last_dx:+.0f}, dy={last_dy:+.0f} px)"
+                        )
 
             if success:
+                arm_txt = (
+                    f" | brazo=(base={last_angles[0]}°, codo={last_angles[1]}°)"
+                    if last_angles is not None
+                    else ""
+                )
                 self._publish(
-                    f"[VISION] LISTO | figura={last_label} | marcador centrado y estable",
+                    f"[VISION] LISTO | figura={last_label}{arm_txt} | marcador centrado y estable",
                     address,
                 )
             else:

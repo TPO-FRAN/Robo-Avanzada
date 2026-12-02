@@ -40,7 +40,7 @@ _MANUAL_DRIVE_VERBS = frozenset({
 })
 _VISION_SAFE_VERBS = frozenset({
     "AJUSTAR", "CAPTURAR", "CANCELAR", "VISION_ESTADO",
-    "PLANTILLA", "RECARGAR_PLANTILLAS", "ESTADO", "STATUS", "PING",
+    "PLANTILLA", "RECARGAR_PLANTILLAS", "ESTADO", "STATUS", "LEER", "READ", "PING",
 })
 
 
@@ -411,6 +411,15 @@ class UDPRoverServer:
                         reply = mode_reply
                     else:
                         reply = self.controller.execute_command(cmd, defer_events=True)
+                        verb_tok = cmd.replace(",", " ").strip().split()
+                        if (
+                            verb_tok
+                            and verb_tok[0].replace("_", "-").upper()
+                            in ("ESTADO", "STATUS", "LEER", "READ")
+                            and self.vision_manager is not None
+                            and reply.startswith("Estado Rover ->")
+                        ):
+                            reply = f"{reply} | {self.vision_manager.get_live_detection_summary()}"
 
                 self._send_udp(reply, addr)
                 print(f"[TX->UDP] '{reply}' -> {addr[0]}:{addr[1]}")

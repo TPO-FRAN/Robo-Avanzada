@@ -67,6 +67,7 @@ class ArmVisionCameraHub:
             "plantillas_por_clase": {},
             "ajuste_habilitado": False,
             "detectado": False,
+            "confirmado": False,
             "figura_actual": "",
             "score": None,
             "runner_up": None,
@@ -208,6 +209,7 @@ class ArmVisionCameraHub:
             "plantillas_por_clase": detector.template_counts(),
             "ajuste_habilitado": bool(detector.cfg.adjust_enabled),
             "detectado": p is not None,
+            "confirmado": bool(p.confirmed) if p is not None else False,
             "figura_actual": p.label if p is not None else "",
             "score": round(float(p.score), 3) if (p is not None and math.isfinite(p.score)) else None,
             "runner_up": (

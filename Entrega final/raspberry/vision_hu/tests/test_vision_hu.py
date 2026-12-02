@@ -548,13 +548,14 @@ class TestVisionHuIntegration(unittest.TestCase):
                     vm.shutdown()
                     ctrl.stop()
 
-    def test_laptop_hmi_uses_only_fija_worker_and_dual_terminals(self):
+    def test_laptop_hmi_shows_both_cameras_dual_terminals_and_detection_flag(self):
         hmi_path = LAPTOP_DIR / "main.py"
         src = hmi_path.read_text(encoding="utf-8")
         tree = ast.parse(src)
 
         self.assertIn("response_output", src)
         self.assertIn("command_output", src)
+        self.assertIn("detect_flag_label", src)
 
         init_node = None
         for node in tree.body:
@@ -565,9 +566,9 @@ class TestVisionHuIntegration(unittest.TestCase):
         self.assertIsNotNone(init_node)
         init_src = ast.get_source_segment(src, init_node) or ""
         self.assertIn("/fija.jpg", init_src)
-        self.assertNotIn("/movil.jpg", init_src)
+        self.assertIn("/movil.jpg", init_src)
         self.assertIn('"fija": SnapshotWorker', init_src)
-        self.assertNotIn('"movil": SnapshotWorker', init_src)
+        self.assertIn('"movil": SnapshotWorker', init_src)
 
         spec_l = importlib.util.spec_from_file_location("laptop_hmi_layout_check", hmi_path)
         laptop_main = importlib.util.module_from_spec(spec_l)
@@ -577,6 +578,35 @@ class TestVisionHuIntegration(unittest.TestCase):
         self.assertEqual(txt, "SIN VIDEO (503): Sin cámara")
         self.assertEqual(color, laptop_main.AMBER)
         self.assertTrue((LAPTOP_DIR / "muestras").is_dir())
+
+        flag_fn = laptop_main.RoverHMI._format_detection_flag
+        t_off, led_off, _, _ = flag_fn(None)
+        self.assertIn("SIN CONEXIÓN", t_off)
+        self.assertEqual(led_off, laptop_main.RED)
+
+        t_none, led_none, _, _ = flag_fn({"vision": {"habilitada": True, "detectado": False}})
+        self.assertIn("SIN FIGURA", t_none)
+        self.assertEqual(led_none, "#5A6B82")
+
+        t_amber, led_amber, _, _ = flag_fn(
+            {"vision": {"habilitada": True, "detectado": True, "confirmado": False, "figura_actual": "Sin identificar"}}
+        )
+        self.assertIn("OBJETO NARANJA", t_amber)
+        self.assertEqual(led_amber, laptop_main.AMBER)
+
+        t_ok, led_ok, _, _ = flag_fn(
+            {
+                "vision": {
+                    "habilitada": True,
+                    "detectado": True,
+                    "confirmado": True,
+                    "figura_actual": "Cuadrado",
+                    "centrado": True,
+                }
+            }
+        )
+        self.assertEqual(t_ok, "FIGURA: Cuadrado [CENTRADA]")
+        self.assertEqual(led_ok, laptop_main.TEAL)
 
     def test_sample_sync_saves_object_timestamp_image_and_csv_in_muestras(self):
         from sample_sync import LaptopSampleSync
@@ -702,6 +732,140 @@ class TestVisionHuIntegration(unittest.TestCase):
                     http_srv._thread.join(timeout=1.0)
                 vm.shutdown()
                 ctrl.stop()
+
+    def test_adjust_moves_servos_and_auto_inverts_sign(self):
+        for servo_sign in (1, -1):
+            ctrl = _SimController()
+            ctrl.start()
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                cfg_data = json.loads((RASP_DIR / "vision_hu" / "config.json").read_text(encoding="utf-8"))
+                cfg_data["templates_dir"] = str(RASP_DIR / "vision_hu" / "shape_templates")
+                cfg_data["adjust"]["enabled"] = True
+                cfg_data["adjust"]["jacobian_px_per_degree"] = [[8.0, 0.0], [0.0, 8.0]]
+                cfg_data["adjust"]["settle_s"] = 0.01
+                cfg_data["adjust"]["stable_frames"] = 3
+                cfg_data["adjust"]["timeout_s"] = 8.0
+                cfg_path = base / "config.json"
+                cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+                detector = HuShapeDetector(config_path=cfg_path)
+                target_b, target_e = (100, 35) if servo_sign == 1 else (80, 15)
+                events: list[str] = []
+                done = threading.Event()
+
+                def _notify(msg, addr):
+                    events.append(msg)
+                    if "[VISION] LISTO" in msg or "[VISION][ERROR]" in msg:
+                        done.set()
+
+                def _dynamic_frame(after_ts=0.0, timeout=2.0):
+                    time.sleep(0.005)
+                    cur_b = ctrl._arduino._sim_arm_b
+                    cur_e = ctrl._arduino._sim_arm_e
+                    cx = int(round(320 + servo_sign * 8.0 * (cur_b - target_b)))
+                    cy = int(round(240 + servo_sign * 8.0 * (cur_e - target_e)))
+                    return _make_square_frame(cx, cy), time.monotonic()
+
+                brazo_cmds: list[str] = []
+                orig_exec = ctrl.execute_command
+
+                def _spy_exec(cmd: str, defer_events: bool = False) -> str:
+                    if cmd.startswith("BRAZO "):
+                        brazo_cmds.append(cmd)
+                    return orig_exec(cmd, defer_events=defer_events)
+
+                ctrl.execute_command = _spy_exec  # type: ignore[method-assign]
+                vm = HuVisionManager(
+                    ctrl,
+                    notify=_notify,
+                    frame_provider=_dynamic_frame,
+                    detector=detector,
+                )
+                try:
+                    reply = vm.handle_command("AJUSTAR", ("127.0.0.1", 5555))
+                    self.assertIn("AJUSTANDO", reply)
+                    self.assertTrue(done.wait(timeout=6.0), f"Eventos (sign={servo_sign}): {events}")
+                    self.assertEqual(vm.state, VisionState.READY, f"Eventos (sign={servo_sign}): {events}")
+                    self.assertGreater(len(brazo_cmds), 0)
+                    self.assertTrue(any("[VISION] LISTO" in e and "brazo=(" in e for e in events))
+                    self.assertLessEqual(abs(ctrl._arduino._sim_arm_b - target_b), 3)
+                    self.assertLessEqual(abs(ctrl._arduino._sim_arm_e - target_e), 3)
+                finally:
+                    vm.shutdown()
+                    ctrl.stop()
+
+    def test_estado_includes_mobile_camera_figure_and_confirmado_flag(self):
+        ctrl = _SimController()
+        ctrl.start()
+        detector = HuShapeDetector()
+        hub = ArmVisionCameraHub(usb="/dev/video2", vision_enabled=True, detector=detector)
+        vm = HuVisionManager(
+            ctrl,
+            snapshot_provider=hub.get_latest_snapshot,
+            detector=detector,
+        )
+        hub.set_vision_manager(vm)
+        srv = UDPRoverServer(
+            controller=ctrl,
+            udp_ip="127.0.0.1",
+            udp_port=0,
+            camera_port=0,
+            vision_manager=vm,
+        )
+        http_srv = HMIImageServer(
+            rover_udp_server=srv,
+            ip="127.0.0.1",
+            port=0,
+            arm_hub=hub,
+            vision_manager=vm,
+        )
+        srv.start()
+        http_srv._thread.start()
+        port = srv._sock.getsockname()[1]
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(2.0)
+        opener = build_opener(ProxyHandler({}))
+
+        def _rpc(msg: str) -> str:
+            sock.sendto(msg.encode("utf-8"), ("127.0.0.1", port))
+            data, _ = sock.recvfrom(2048)
+            return data.decode("utf-8")
+
+        try:
+            sq = _make_square_frame()
+            for _ in range(4):
+                annotated, analysis, info = hub.process_frame(sq, detector)
+            ok, enc = cv2.imencode(".jpg", annotated)
+            self.assertTrue(ok)
+            hub._publish_raw_frame(sq, enc.tobytes(), vision_info=info, analysis=analysis)
+
+            with opener.open(Request(f"http://127.0.0.1:{http_srv.port}/estado"), timeout=2.0) as resp:
+                estado_json = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(estado_json["vision"]["confirmado"])
+
+            estado_txt = _rpc("ESTADO")
+            self.assertIn("Temp=", estado_txt)
+            self.assertIn("LDR=", estado_txt)
+            self.assertIn("Cámara móvil=Cuadrado (", estado_txt)
+
+            blank = np.zeros((480, 640, 3), dtype=np.uint8)
+            for _ in range(6):
+                ann_b, ana_b, inf_b = hub.process_frame(blank, detector)
+            ok_b, enc_b = cv2.imencode(".jpg", ann_b)
+            self.assertTrue(ok_b)
+            hub._publish_raw_frame(blank, enc_b.tobytes(), vision_info=inf_b, analysis=ana_b)
+
+            estado_empty = _rpc("ESTADO")
+            self.assertIn("Cámara móvil=Sin figura en vista", estado_empty)
+        finally:
+            sock.close()
+            http_srv._http.shutdown()
+            http_srv._http.server_close()
+            if http_srv._thread.is_alive():
+                http_srv._thread.join(timeout=1.0)
+            srv.shutdown()
+            ctrl.stop()
 
 
 if __name__ == "__main__":

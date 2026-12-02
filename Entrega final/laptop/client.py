@@ -340,7 +340,7 @@ class RoverControlClient:
         print("  Sensores y Giros en Grados (IMU GY-511 LSM303DLHC):")
         print("    GIROD <1-360>                 Ej: GIROD 20    (Giro cerrado 20° a la derecha)")
         print("    GIROI <1-360>                 Ej: GIROI 20    (Giro cerrado 20° a la izquierda)")
-        print("    ESTADO                        Consulta IMU, Ultrasónicos, Temp y LDR (alias: STATUS)")
+        print("    ESTADO                        Consulta IMU, US, Temp, LDR y figura en cámara móvil (alias: STATUS)")
         print("-" * 74)
         print("  Modos de Navegación (Manual por defecto <-> Autónomo A* + ArUco):")
         print("    MANU                          Modo manual por defecto (control con comandos)")

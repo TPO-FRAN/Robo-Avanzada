@@ -1,8 +1,9 @@
-"""HMI única para Robo-Avanzada: cámara fija + doble terminal UDP (respuestas y comandos).
+"""HMI única para Robo-Avanzada: 2 cámaras (UGREEN fija + móvil brazo), luz de detección y doble terminal UDP.
 
 Usa exactamente el cliente existente (RoverControlClient de client.py) sin
-modificar su protocolo. En la HMI se despliega únicamente la cámara fija (/fija.jpg);
-la cámara móvil del brazo permanece activa en la Raspberry Pi para AJUSTAR y CAPTURAR.
+modificar su protocolo. Ninguna cámara se abre directamente en la laptop:
+ambos streams llegan por HTTP (/fija.jpg y /movil.jpg) y las muestras se
+sincronizan hacia Entrega final/laptop/muestras/.
 
 Instalar: python -m pip install pillow
 Iniciar:  python main.py --ip 172.32.227.240
@@ -138,17 +139,17 @@ class StatusPoller:
             except Exception:
                 payload = None
             SnapshotWorker._latest(self.statuses, payload)
-            self.stop_event.wait(1.0)
+            self.stop_event.wait(0.5)
 
 
 class RoverHMI:
     def __init__(self, root: tk.Tk, *, server_ip: str, udp_port: int,
                  camera_host: str, http_port: int):
         self.root = root
-        self.root.title("Robo-Avanzada | HMI · Cámara fija y terminales UDP")
+        self.root.title("Robo-Avanzada | HMI · Ambas cámaras, flag de visión y terminales UDP")
         self.root.configure(bg=BG)
-        self.root.geometry("1350x860")
-        self.root.minsize(960, 740)
+        self.root.geometry("1350x880")
+        self.root.minsize(980, 760)
         self.closing = False
         self.nav_mode = "MANU"
         self.history = []
@@ -159,23 +160,23 @@ class RoverHMI:
         self.image_sizes = {}
         self.labels = {}
         self.camera_status = {}
-        self.worker_statuses = {"fija": "Conectando..."}
+        self.worker_statuses = {"fija": "Conectando...", "movil": "Conectando..."}
         self.http_camera_errors = {"fija": "", "movil": ""}
         self._http_connected = False
         self._http_had_disconnect = False
         self._last_seen_capture_id = ""
         self.workers = {}
         self.vision_info_label = None
+        self.detect_flag_label = None
 
         self._build_ui(server_ip, udp_port)
 
         self.client = HMIControlClient(server_ip, udp_port, self._receive_message)
         # URL HMI distinta de UDP: el servidor HTTP está en la Raspberry.
-        # La cámara móvil del brazo sigue activa en la Pi para AJUSTAR/CAPTURAR,
-        # pero en la HMI solo se despliega /fija.jpg; su panel derecho muestra respuestas UDP.
         host = camera_host or server_ip
         self.workers = {
             "fija": SnapshotWorker(f"http://{host}:{http_port}/fija.jpg"),
+            "movil": SnapshotWorker(f"http://{host}:{http_port}/movil.jpg"),
         }
         for worker in self.workers.values():
             worker.start()
@@ -195,10 +196,10 @@ class RoverHMI:
         self.root.after(70, self._refresh)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind_all("<Escape>", self._emergency_shortcut)
-        self._write_command_log("HMI iniciada. Terminal dividida estilo client.py activa.", "info")
+        self._write_command_log("HMI iniciada. Ambas cámaras (UGREEN + brazo) y terminales activas.", "info")
         self._write_command_log("Usa MANU para control manual; AUTO X Y para una meta en metros.", "info")
         self._write_command_log(
-            f"Visión Hu v2 (cámara del brazo): CAPTURAR guarda imagen+CSV local en {MUESTRAS_DIR / 'muestras.csv'}.",
+            f"Visión Hu v2: AJUSTAR centra el brazo | CAPTURAR guarda imagen+CSV en {MUESTRAS_DIR / 'muestras.csv'}.",
             "info",
         )
         self.command_entry.focus_set()
@@ -217,76 +218,82 @@ class RoverHMI:
                                      font=("Segoe UI", 10, "bold"), padx=12, pady=6)
         self.vision_badge.pack(side="right", padx=(0, 8))
 
-        top_area = tk.Frame(self.root, bg=BG, padx=18, pady=12)
+        self.detect_flag_frame = tk.Frame(
+            header,
+            bg=CARD,
+            padx=10,
+            pady=5,
+            highlightthickness=1,
+            highlightbackground="#5A6B82",
+        )
+        self.detect_flag_frame.pack(side="right", padx=(0, 8))
+        self.detect_led_canvas = tk.Canvas(
+            self.detect_flag_frame,
+            width=14,
+            height=14,
+            bg=CARD,
+            highlightthickness=0,
+        )
+        self.detect_led_canvas.pack(side="left", padx=(0, 6))
+        self.detect_dot_id = self.detect_led_canvas.create_oval(
+            2, 2, 12, 12, fill="#5A6B82", outline=""
+        )
+        self.detect_flag_label = tk.Label(
+            self.detect_flag_frame,
+            text="SIN FIGURA DETECTADA",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.detect_flag_label.pack(side="left")
+
+        # Fila superior: Ambas cámaras (Arriba-Izq: UGREEN fija, Arriba-Der: Móvil brazo)
+        top_area = tk.Frame(self.root, bg=BG, padx=18, pady=10)
         top_area.pack(fill="both", expand=True)
         top_area.grid_columnconfigure(0, weight=1, uniform="top_panels")
         top_area.grid_columnconfigure(1, weight=1, uniform="top_panels")
         top_area.grid_rowconfigure(0, weight=1)
 
-        # Panel superior izquierdo: Cámara fija (/fija.jpg)
-        cam_panel = tk.Frame(top_area, bg=CARD, padx=10, pady=10)
-        cam_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        cam_panel.pack_propagate(False)
-        tk.Label(cam_panel, text="CÁMARA FIJA", bg=CARD, fg=FG,
-                 font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=4)
-        tk.Label(cam_panel, text="Vista de navegación manual · Cámara USB",
-                 bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=4, pady=(0, 7))
-        canvas = tk.Label(cam_panel, text="ESPERANDO VIDEO", bg=FRAME, fg=MUTED,
-                          font=("Segoe UI", 13))
-        canvas.pack(fill="both", expand=True)
-        canvas.bind("<Configure>", lambda e: self._render("fija"))
-        self.labels["fija"] = canvas
-        fija_status = tk.Label(cam_panel, text="Conectando...", bg=CARD, fg=MUTED,
-                               font=("Segoe UI", 9))
-        fija_status.pack(anchor="w", pady=(7, 0), padx=4)
-        self.camera_status["fija"] = fija_status
+        for col, (key, title, subtitle) in enumerate((
+            ("fija", "CÁMARA FIJA · UGREEN", "Vista de navegación manual · Cámara USB"),
+            ("movil", "CÁMARA MÓVIL · BRAZO / VISIÓN", "Brazo 2 GDL · Hu + Geometría (v2)"),
+        )):
+            cam_panel = tk.Frame(top_area, bg=CARD, padx=10, pady=10)
+            cam_panel.grid(row=0, column=col, sticky="nsew", padx=(0, 8) if col == 0 else (8, 0))
+            cam_panel.pack_propagate(False)
+            tk.Label(cam_panel, text=title, bg=CARD, fg=FG,
+                     font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=4)
+            tk.Label(cam_panel, text=subtitle, bg=CARD, fg=MUTED,
+                     font=("Segoe UI", 9)).pack(anchor="w", padx=4, pady=(0, 7))
+            canvas = tk.Label(cam_panel, text="ESPERANDO VIDEO", bg=FRAME, fg=MUTED,
+                              font=("Segoe UI", 13))
+            canvas.pack(fill="both", expand=True)
+            canvas.bind("<Configure>", lambda e, k=key: self._render(k))
+            self.labels[key] = canvas
+            cam_status = tk.Label(cam_panel, text="Conectando...", bg=CARD, fg=MUTED,
+                                  font=("Segoe UI", 9))
+            cam_status.pack(anchor="w", pady=(7, 0), padx=4)
+            self.camera_status[key] = cam_status
+            if key == "movil":
+                self.vision_info_label = tk.Label(
+                    cam_panel,
+                    text="Visión: esperando /estado HTTP...",
+                    bg=CARD,
+                    fg=MUTED,
+                    font=("Segoe UI", 9),
+                )
+                self.vision_info_label.pack(anchor="w", pady=(2, 0), padx=4)
 
-        # Panel superior derecho: Terminal de Respuestas (monitor de client.py)
-        resp_panel = tk.Frame(top_area, bg=CARD, padx=10, pady=10)
-        resp_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        resp_panel.pack_propagate(False)
-        tk.Label(resp_panel, text="TERMINAL DE RESPUESTAS · RASPBERRY PI 5",
-                 bg=CARD, fg=FG, font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=4)
-        tk.Label(resp_panel,
-                 text="Respuestas y eventos asíncronos del rover (monitor de client.py)",
-                 bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=4, pady=(0, 7))
-        resp_area = tk.Frame(resp_panel, bg=FRAME)
-        resp_area.pack(fill="both", expand=True)
-        self.response_output = tk.Text(
-            resp_area, bg=FRAME, fg=FG, insertbackground=FG, font=("Consolas", 10),
-            relief="flat", padx=10, pady=8, wrap="word", state="disabled",
-        )
-        resp_scroll = tk.Scrollbar(resp_area, command=self.response_output.yview)
-        self.response_output.configure(yscrollcommand=resp_scroll.set)
-        resp_scroll.pack(side="right", fill="y")
-        self.response_output.pack(side="left", fill="both", expand=True)
-        for widget in (self.response_output,):
-            widget.tag_configure("header", foreground=TEAL)
-            widget.tag_configure("rx", foreground="#A8F0C5")
-            widget.tag_configure("vision", foreground="#63E6BE")
-            widget.tag_configure("warn", foreground=AMBER)
-            widget.tag_configure("info", foreground=MUTED)
-            widget.tag_configure("err", foreground="#FF8792")
-        for line in (
-            "=" * 64,
-            "  TERMINAL DE RESPUESTAS DEL ROVER — RASPBERRY PI 5",
-            "  Esperando respuestas y eventos del Rover...",
-            "=" * 64,
-        ):
-            self._append_text_widget(self.response_output, line, "header")
+        # Fila inferior: Doble terminal estilo client.py (Abajo-Izq: Comandos, Abajo-Der: Respuestas)
+        bottom_area = tk.Frame(self.root, bg=BG, padx=18)
+        bottom_area.pack(fill="both", expand=False, pady=(0, 14))
+        bottom_area.grid_columnconfigure(0, weight=1, uniform="bottom_panels")
+        bottom_area.grid_columnconfigure(1, weight=1, uniform="bottom_panels")
+        bottom_area.grid_rowconfigure(0, weight=1)
 
-        self.vision_info_label = tk.Label(
-            resp_panel,
-            text="Cámara brazo / Visión: esperando /estado HTTP...",
-            bg=CARD,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-        )
-        self.vision_info_label.pack(anchor="w", pady=(7, 0), padx=4)
-
-        # Panel inferior: Terminal de Comandos (cliente laptop)
-        terminal = tk.Frame(self.root, bg=CARD, padx=14, pady=9)
-        terminal.pack(fill="both", expand=False, padx=18, pady=(0, 14))
+        # Abajo-Izquierda: Terminal de Comandos (cliente laptop)
+        terminal = tk.Frame(bottom_area, bg=CARD, padx=12, pady=9)
+        terminal.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         tk.Label(terminal, text="TERMINAL DE COMANDOS · CLIENTE LAPTOP",
                  bg=CARD, fg=FG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 6))
         text_area = tk.Frame(terminal, bg=FRAME)
@@ -317,6 +324,35 @@ class RoverHMI:
         self.command_entry.bind("<Up>", self._history_up)
         self.command_entry.bind("<Down>", self._history_down)
         self._button(entry_row, "ENVIAR ↵", self._submit, BLUE).pack(side="left", padx=(8, 0))
+
+        # Abajo-Derecha: Terminal de Respuestas (monitor de client.py)
+        resp_panel = tk.Frame(bottom_area, bg=CARD, padx=12, pady=9)
+        resp_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        tk.Label(resp_panel, text="TERMINAL DE RESPUESTAS · RASPBERRY PI 5",
+                 bg=CARD, fg=FG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 6))
+        resp_area = tk.Frame(resp_panel, bg=FRAME)
+        resp_area.pack(fill="both", expand=True)
+        self.response_output = tk.Text(
+            resp_area, height=8, bg=FRAME, fg=FG, insertbackground=FG, font=("Consolas", 10),
+            relief="flat", padx=10, pady=8, wrap="word", state="disabled",
+        )
+        resp_scroll = tk.Scrollbar(resp_area, command=self.response_output.yview)
+        self.response_output.configure(yscrollcommand=resp_scroll.set)
+        resp_scroll.pack(side="right", fill="y")
+        self.response_output.pack(side="left", fill="both", expand=True)
+        self.response_output.tag_configure("header", foreground=TEAL)
+        self.response_output.tag_configure("rx", foreground="#A8F0C5")
+        self.response_output.tag_configure("vision", foreground="#63E6BE")
+        self.response_output.tag_configure("warn", foreground=AMBER)
+        self.response_output.tag_configure("info", foreground=MUTED)
+        self.response_output.tag_configure("err", foreground="#FF8792")
+        for line in (
+            "=" * 58,
+            "  TERMINAL DE RESPUESTAS DEL ROVER — RASPBERRY PI 5",
+            "  Esperando respuestas y eventos del Rover...",
+            "=" * 58,
+        ):
+            self._append_text_widget(self.response_output, line, "header")
 
     @staticmethod
     def _button(parent, text, command, bg, padx=10):
@@ -439,12 +475,12 @@ class RoverHMI:
         self._write_command_log(
             "Comandos: MANU | AUTO [X1 Y1 [X2 Y2] [X3 Y3]] | META X1 Y1 [X2 Y2] [X3 Y3] | "
             "ADELANTE 40 | ATRAS 40 | GIRARD 30 | GIRARI 30 | GIROD 90 | GIROI 90 | "
-            "BRAZO 90 120 | BRAZOEXT | BRAZOH | ESTADO (IMU, US, Temp, LDR) | ALTO | SALIR",
+            "BRAZO 90 120 | BRAZOEXT | BRAZOH | ESTADO (IMU, US, Temp, LDR, figura móvil) | ALTO | SALIR",
             "info",
         )
         self._write_command_log(
-            "Visión Hu v2 (en cámara móvil del brazo): CAPTURAR (foto + CSV directo con Temp/LDR) | "
-            "AJUSTAR (opcional) | PLANTILLA <1-4> | RECARGAR_PLANTILLAS | CANCELAR | VISION_ESTADO.",
+            "Visión Hu v2 (en cámara móvil del brazo): CAPTURAR (imagen+CSV en laptop/muestras/) | "
+            "AJUSTAR (mueve servos) | PLANTILLA <1-4> | RECARGAR_PLANTILLAS | CANCELAR | VISION_ESTADO.",
             "vision",
         )
         self._write_command_log(
@@ -501,6 +537,34 @@ class RoverHMI:
         )
         label.configure(text=text, fg=color)
 
+    @staticmethod
+    def _format_detection_flag(payload: dict | None) -> tuple[str, str, str, str]:
+        """Devuelve (texto, led_color, bg_color, fg_color) para la luz de detección."""
+        if not isinstance(payload, dict):
+            return ("DETECCIÓN: SIN CONEXIÓN", RED, CARD, MUTED)
+        v = payload.get("vision")
+        if not isinstance(v, dict) or not v.get("habilitada"):
+            return ("DETECCIÓN: INACTIVA", "#5A6B82", CARD, MUTED)
+        if v.get("detectado"):
+            figura = str(v.get("figura_actual") or "").strip()
+            confirmado = bool(v.get("confirmado")) or (
+                figura not in ("", "?", "Sin identificar", "SIN_MARCADOR")
+            )
+            if confirmado and figura:
+                suffix = " [CENTRADA]" if v.get("centrado") else ""
+                return (f"FIGURA: {figura}{suffix}", TEAL, "#123B32", "#A8F0C5")
+            return ("OBJETO NARANJA (CLASIFICANDO...)", AMBER, "#3A2E14", AMBER)
+        return ("SIN FIGURA DETECTADA", "#5A6B82", CARD, MUTED)
+
+    def _update_detection_flag(self, payload: dict | None):
+        if getattr(self, "detect_flag_label", None) is None:
+            return
+        text, led_color, bg_color, fg_color = self._format_detection_flag(payload)
+        self.detect_flag_frame.configure(bg=bg_color, highlightbackground=led_color)
+        self.detect_led_canvas.configure(bg=bg_color)
+        self.detect_led_canvas.itemconfigure(self.detect_dot_id, fill=led_color)
+        self.detect_flag_label.configure(text=text, bg=bg_color, fg=fg_color)
+
     def _apply_http_status(self, payload: dict | None):
         if not isinstance(payload, dict):
             if self._http_connected:
@@ -509,9 +573,11 @@ class RoverHMI:
             self.http_camera_errors["fija"] = ""
             self.http_camera_errors["movil"] = ""
             self._update_camera_status_label("fija")
+            self._update_camera_status_label("movil")
+            self._update_detection_flag(None)
             if self.vision_info_label is not None:
                 self.vision_info_label.configure(
-                    text="Cámara brazo / Visión: sin conexión con /estado HTTP",
+                    text="Visión: sin conexión con /estado HTTP",
                     fg=AMBER,
                 )
             return
@@ -528,21 +594,16 @@ class RoverHMI:
         self.http_camera_errors["fija"] = str(payload.get("fija_error") or "")
         self.http_camera_errors["movil"] = str(payload.get("movil_error") or "")
         self._update_camera_status_label("fija")
+        self._update_camera_status_label("movil")
+        self._update_detection_flag(payload)
 
         if self.vision_info_label is None:
             return
 
-        movil_err = self.http_camera_errors["movil"].strip()
-        if payload.get("movil_conectada"):
-            arm_status = "Cámara brazo: ACTIVA"
-        elif movil_err:
-            arm_status = f"Cámara brazo: SIN VIDEO ({movil_err})"
-        else:
-            arm_status = "Cámara brazo: SIN VIDEO"
-
         v = payload.get("vision")
         if not isinstance(v, dict) or not v.get("habilitada"):
-            self.vision_info_label.configure(text=f"{arm_status} | Visión no configurada", fg=MUTED)
+            err = self.http_camera_errors["movil"].strip() or "Visión no configurada"
+            self.vision_info_label.configure(text=f"Visión: {err}", fg=MUTED)
             return
 
         plantillas = v.get("plantillas", 0)
@@ -561,7 +622,7 @@ class RoverHMI:
         if captura_id and captura_id != self._last_seen_capture_id:
             self._last_seen_capture_id = captura_id
             self.sample_sync.trigger_sync()
-        parts = [arm_status, f"Plantillas: {plantillas}", f"Ajuste: {ajuste}", f"Detección: {det}"]
+        parts = [f"Plantillas: {plantillas}", f"Ajuste: {ajuste}", f"Detección: {det}"]
         if captura:
             parts.append(f"Última: {captura}")
         if v.get("ultimo_error"):
