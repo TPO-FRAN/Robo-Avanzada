@@ -71,6 +71,9 @@ constexpr uint8_t PIN_I2C_SCL = 22;
 constexpr uint8_t PIN_TRIG1  = 4, PIN_ECHO1 = 34; // Input-only; requires 5V->3.3V divider
 constexpr uint8_t PIN_TRIG2  = 2, PIN_ECHO2 = 35; // Input-only; requires 5V->3.3V divider
 
+constexpr uint8_t PIN_LDR    = 13; // ADC2_CH4 (reserved for LDR; safe while Wi-Fi/BT unused)
+constexpr uint8_t PIN_TEMP   = 12; // ADC2_CH5 (reserved for Temp; CAUTION: MTDI strapping pin, must be LOW at boot)
+
 // ── LEDC PWM & Motion Constants ──────────────────────────────────────────────
 constexpr uint32_t MOTOR_PWM_HZ      = 2000UL;
 constexpr uint8_t  MOTOR_PWM_BITS    = 10U;
