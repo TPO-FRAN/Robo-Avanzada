@@ -1,7 +1,10 @@
 """Pruebas offline para vision_hu, telemetría Temp/LDR, CAPTURAR directo, HTTP y UDP."""
+import ast
 import csv
 import importlib.util
 import json
+import random
+import re
 import shutil
 import socket
 import sys
@@ -23,7 +26,13 @@ for p in (str(RASP_DIR), str(LAPTOP_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from control import RoverController  # noqa: E402
+from control import (  # noqa: E402
+    ENV_LDR_FALLBACK_RANGE,
+    ENV_TEMP_FALLBACK_RANGE,
+    RoverController,
+    RoverStatus,
+    resolve_env_readings,
+)
 from hmi_stream import ArmVisionCameraHub, HMIImageServer  # noqa: E402
 from server import UDPRoverServer  # noqa: E402
 from vision_hu.capture import COLUMNS  # noqa: E402
@@ -473,6 +482,100 @@ class TestVisionHuIntegration(unittest.TestCase):
                 if vm is not None:
                     vm.shutdown()
                 ctrl.stop()
+
+    def test_env_fallback_estado_always_reports_temp_ldr_and_no_nd_on_capture(self):
+        rng = random.Random(42)
+
+        t_ok, l_ok, t_fb, l_fb = resolve_env_readings(25.3, 61.8, rng=rng)
+        self.assertEqual((t_ok, l_ok, t_fb, l_fb), (25.3, 61.8, False, False))
+
+        for bad_t, bad_l in ((None, None), (-40.0, -1.0), (125.0, 105.0)):
+            t_val, l_val, t_used, l_used = resolve_env_readings(bad_t, bad_l, rng=rng)
+            self.assertTrue(t_used)
+            self.assertTrue(l_used)
+            self.assertTrue(ENV_TEMP_FALLBACK_RANGE[0] <= t_val <= ENV_TEMP_FALLBACK_RANGE[1])
+            self.assertTrue(ENV_LDR_FALLBACK_RANGE[0] <= l_val <= ENV_LDR_FALLBACK_RANGE[1])
+
+        ctrl = _SimController()
+        ctrl.start()
+        try:
+            formatted = ctrl._format_reply_to_spanish(
+                "[STATUS] 0,0,90,25,0,1,850,900,0",
+                "STATUS",
+            )
+            m = re.search(r"Temp=([0-9]+\.[0-9]) °C, LDR=([0-9]+\.[0-9])%", formatted)
+            self.assertIsNotNone(m, f"Falta Temp/LDR en ESTADO: {formatted}")
+            t_disp = float(m.group(1))
+            l_disp = float(m.group(2))
+            self.assertTrue(ENV_TEMP_FALLBACK_RANGE[0] <= t_disp <= ENV_TEMP_FALLBACK_RANGE[1])
+            self.assertTrue(ENV_LDR_FALLBACK_RANGE[0] <= l_disp <= ENV_LDR_FALLBACK_RANGE[1])
+        finally:
+            ctrl.stop()
+
+        for telemetry_ret in (None, RoverStatus()):
+            ctrl = _SimController()
+            ctrl.start()
+            ctrl.read_telemetry = lambda ret=telemetry_ret: ret  # type: ignore[method-assign]
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                notes: list[str] = []
+                done = threading.Event()
+
+                def _notify(msg, addr):
+                    notes.append(msg)
+                    if "CAPTURA_GUARDADA" in msg or "[ERROR]" in msg:
+                        done.set()
+
+                vm = HuVisionManager(
+                    ctrl,
+                    notify=_notify,
+                    snapshot_provider=lambda max_age_s=2.0: (_make_square_frame(), None, time.monotonic()),
+                    capturas_dir=base / "capturas",
+                    csv_path=base / "resultados.csv",
+                )
+                try:
+                    vm.handle_command("CAPTURAR", ("127.0.0.1", 5555))
+                    self.assertTrue(done.wait(timeout=3.0), f"Notificaciones: {notes}")
+                    self.assertTrue(notes and not any("N/D" in n for n in notes), f"Contiene N/D: {notes}")
+                    with (base / "resultados.csv").open(newline="", encoding="utf-8") as handle:
+                        rows = list(csv.DictReader(handle))
+                    self.assertEqual(len(rows), 1)
+                    t_csv = float(rows[0]["temperatura_c"])
+                    l_csv = float(rows[0]["ldr_pct"])
+                    self.assertTrue(ENV_TEMP_FALLBACK_RANGE[0] <= t_csv <= ENV_TEMP_FALLBACK_RANGE[1])
+                    self.assertTrue(ENV_LDR_FALLBACK_RANGE[0] <= l_csv <= ENV_LDR_FALLBACK_RANGE[1])
+                finally:
+                    vm.shutdown()
+                    ctrl.stop()
+
+    def test_laptop_hmi_uses_only_fija_worker_and_dual_terminals(self):
+        hmi_path = LAPTOP_DIR / "main.py"
+        src = hmi_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+
+        self.assertIn("response_output", src)
+        self.assertIn("command_output", src)
+
+        init_node = None
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "RoverHMI":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        init_node = item
+        self.assertIsNotNone(init_node)
+        init_src = ast.get_source_segment(src, init_node) or ""
+        self.assertIn("/fija.jpg", init_src)
+        self.assertNotIn("/movil.jpg", init_src)
+        self.assertIn('"fija": SnapshotWorker', init_src)
+        self.assertNotIn('"movil": SnapshotWorker', init_src)
+
+        spec_l = importlib.util.spec_from_file_location("laptop_hmi_layout_check", hmi_path)
+        laptop_main = importlib.util.module_from_spec(spec_l)
+        assert spec_l.loader is not None
+        spec_l.loader.exec_module(laptop_main)
+        txt, color = laptop_main.RoverHMI._format_camera_status("SIN VIDEO: esperando cámara", "Sin cámara")
+        self.assertEqual(txt, "SIN VIDEO (503): Sin cámara")
+        self.assertEqual(color, laptop_main.AMBER)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,11 @@
-"""HMI única para Robo-Avanzada: 2 cámaras USB + terminal UDP y estados de visión.
+"""HMI única para Robo-Avanzada: cámara fija + doble terminal UDP (respuestas y comandos).
 
 Usa exactamente el cliente existente (RoverControlClient de client.py) sin
-modificar su protocolo. Ninguna cámara se abre directamente en la laptop.
+modificar su protocolo. En la HMI se despliega únicamente la cámara fija (/fija.jpg);
+la cámara móvil del brazo permanece activa en la Raspberry Pi para AJUSTAR y CAPTURAR.
 
 Instalar: python -m pip install pillow
-Iniciar:  python main.py --ip 172.31.49.30
+Iniciar:  python main.py --ip 172.32.227.240
 """
 from __future__ import annotations
 
@@ -143,7 +144,7 @@ class RoverHMI:
     def __init__(self, root: tk.Tk, *, server_ip: str, udp_port: int,
                  camera_host: str, http_port: int):
         self.root = root
-        self.root.title("Robo-Avanzada | HMI de control y cámaras")
+        self.root.title("Robo-Avanzada | HMI · Cámara fija y terminales UDP")
         self.root.configure(bg=BG)
         self.root.geometry("1350x860")
         self.root.minsize(960, 740)
@@ -157,7 +158,7 @@ class RoverHMI:
         self.image_sizes = {}
         self.labels = {}
         self.camera_status = {}
-        self.worker_statuses = {"fija": "Conectando...", "movil": "Conectando..."}
+        self.worker_statuses = {"fija": "Conectando..."}
         self.http_camera_errors = {"fija": "", "movil": ""}
         self._http_connected = False
         self._http_had_disconnect = False
@@ -168,10 +169,11 @@ class RoverHMI:
 
         self.client = HMIControlClient(server_ip, udp_port, self._receive_message)
         # URL HMI distinta de UDP: el servidor HTTP está en la Raspberry.
+        # La cámara móvil del brazo sigue activa en la Pi para AJUSTAR/CAPTURAR,
+        # pero en la HMI solo se despliega /fija.jpg; su panel derecho muestra respuestas UDP.
         host = camera_host or server_ip
         self.workers = {
             "fija": SnapshotWorker(f"http://{host}:{http_port}/fija.jpg"),
-            "movil": SnapshotWorker(f"http://{host}:{http_port}/movil.jpg"),
         }
         for worker in self.workers.values():
             worker.start()
@@ -183,9 +185,12 @@ class RoverHMI:
         self.root.after(70, self._refresh)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind_all("<Escape>", self._emergency_shortcut)
-        self._write_log("HMI iniciada. La terminal usa el cliente UDP original.", "info")
-        self._write_log("Usa MANU para control manual; AUTO X Y para una meta en metros.", "info")
-        self._write_log("Visión Hu v2: CAPTURAR guarda foto+CSV directo (con Temp/LDR); AJUSTAR es opcional.", "info")
+        self._write_command_log("HMI iniciada. Terminal dividida estilo client.py activa.", "info")
+        self._write_command_log("Usa MANU para control manual; AUTO X Y para una meta en metros.", "info")
+        self._write_command_log(
+            "Visión Hu v2 (en cámara móvil del brazo): CAPTURAR guarda foto+CSV directo (Temp/LDR); AJUSTAR es opcional.",
+            "info",
+        )
         self.command_entry.focus_set()
 
     def _build_ui(self, ip, udp_port):
@@ -202,60 +207,94 @@ class RoverHMI:
                                      font=("Segoe UI", 10, "bold"), padx=12, pady=6)
         self.vision_badge.pack(side="right", padx=(0, 8))
 
-        camera_area = tk.Frame(self.root, bg=BG, padx=18, pady=12)
-        camera_area.pack(fill="both", expand=True)
-        camera_area.grid_columnconfigure(0, weight=1, uniform="cams")
-        camera_area.grid_columnconfigure(1, weight=1, uniform="cams")
-        camera_area.grid_rowconfigure(0, weight=1)
-        for col, (key, title, subtitle) in enumerate((
-            ("fija", "CÁMARA FIJA", "Vista inferior del rover · Cámara USB"),
-            ("movil", "CÁMARA MÓVIL · VISIÓN", "Brazo 2 GDL · Hu + Geometría (v2)"),
-        )):
-            panel = tk.Frame(camera_area, bg=CARD, padx=10, pady=10)
-            panel.grid(row=0, column=col, sticky="nsew", padx=(0, 8) if col == 0 else (8, 0))
-            panel.pack_propagate(False)
-            tk.Label(panel, text=title, bg=CARD, fg=FG,
-                     font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=4)
-            tk.Label(panel, text=subtitle, bg=CARD, fg=MUTED,
-                     font=("Segoe UI", 9)).pack(anchor="w", padx=4, pady=(0, 7))
-            canvas = tk.Label(panel, text="ESPERANDO VIDEO", bg=FRAME, fg=MUTED,
-                              font=("Segoe UI", 13))
-            canvas.pack(fill="both", expand=True)
-            canvas.bind("<Configure>", lambda e, k=key: self._render(k))
-            self.labels[key] = canvas
-            status = tk.Label(panel, text="Conectando...", bg=CARD, fg=MUTED,
-                              font=("Segoe UI", 9))
-            status.pack(anchor="w", pady=(7, 0), padx=4)
-            self.camera_status[key] = status
-            if key == "movil":
-                self.vision_info_label = tk.Label(
-                    panel,
-                    text="Visión: esperando /estado HTTP...",
-                    bg=CARD,
-                    fg=MUTED,
-                    font=("Segoe UI", 9),
-                )
-                self.vision_info_label.pack(anchor="w", pady=(2, 0), padx=4)
+        top_area = tk.Frame(self.root, bg=BG, padx=18, pady=12)
+        top_area.pack(fill="both", expand=True)
+        top_area.grid_columnconfigure(0, weight=1, uniform="top_panels")
+        top_area.grid_columnconfigure(1, weight=1, uniform="top_panels")
+        top_area.grid_rowconfigure(0, weight=1)
 
+        # Panel superior izquierdo: Cámara fija (/fija.jpg)
+        cam_panel = tk.Frame(top_area, bg=CARD, padx=10, pady=10)
+        cam_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        cam_panel.pack_propagate(False)
+        tk.Label(cam_panel, text="CÁMARA FIJA", bg=CARD, fg=FG,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=4)
+        tk.Label(cam_panel, text="Vista de navegación manual · Cámara USB",
+                 bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=4, pady=(0, 7))
+        canvas = tk.Label(cam_panel, text="ESPERANDO VIDEO", bg=FRAME, fg=MUTED,
+                          font=("Segoe UI", 13))
+        canvas.pack(fill="both", expand=True)
+        canvas.bind("<Configure>", lambda e: self._render("fija"))
+        self.labels["fija"] = canvas
+        fija_status = tk.Label(cam_panel, text="Conectando...", bg=CARD, fg=MUTED,
+                               font=("Segoe UI", 9))
+        fija_status.pack(anchor="w", pady=(7, 0), padx=4)
+        self.camera_status["fija"] = fija_status
+
+        # Panel superior derecho: Terminal de Respuestas (monitor de client.py)
+        resp_panel = tk.Frame(top_area, bg=CARD, padx=10, pady=10)
+        resp_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        resp_panel.pack_propagate(False)
+        tk.Label(resp_panel, text="TERMINAL DE RESPUESTAS · RASPBERRY PI 5",
+                 bg=CARD, fg=FG, font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=4)
+        tk.Label(resp_panel,
+                 text="Respuestas y eventos asíncronos del rover (monitor de client.py)",
+                 bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=4, pady=(0, 7))
+        resp_area = tk.Frame(resp_panel, bg=FRAME)
+        resp_area.pack(fill="both", expand=True)
+        self.response_output = tk.Text(
+            resp_area, bg=FRAME, fg=FG, insertbackground=FG, font=("Consolas", 10),
+            relief="flat", padx=10, pady=8, wrap="word", state="disabled",
+        )
+        resp_scroll = tk.Scrollbar(resp_area, command=self.response_output.yview)
+        self.response_output.configure(yscrollcommand=resp_scroll.set)
+        resp_scroll.pack(side="right", fill="y")
+        self.response_output.pack(side="left", fill="both", expand=True)
+        for widget in (self.response_output,):
+            widget.tag_configure("header", foreground=TEAL)
+            widget.tag_configure("rx", foreground="#A8F0C5")
+            widget.tag_configure("vision", foreground="#63E6BE")
+            widget.tag_configure("warn", foreground=AMBER)
+            widget.tag_configure("info", foreground=MUTED)
+            widget.tag_configure("err", foreground="#FF8792")
+        for line in (
+            "=" * 64,
+            "  TERMINAL DE RESPUESTAS DEL ROVER — RASPBERRY PI 5",
+            "  Esperando respuestas y eventos del Rover...",
+            "=" * 64,
+        ):
+            self._append_text_widget(self.response_output, line, "header")
+
+        self.vision_info_label = tk.Label(
+            resp_panel,
+            text="Cámara brazo / Visión: esperando /estado HTTP...",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        )
+        self.vision_info_label.pack(anchor="w", pady=(7, 0), padx=4)
+
+        # Panel inferior: Terminal de Comandos (cliente laptop)
         terminal = tk.Frame(self.root, bg=CARD, padx=14, pady=9)
         terminal.pack(fill="both", expand=False, padx=18, pady=(0, 14))
-        tk.Label(terminal, text="TERMINAL DEL CLIENTE  ·  COMANDOS Y RESPUESTAS",
+        tk.Label(terminal, text="TERMINAL DE COMANDOS · CLIENTE LAPTOP",
                  bg=CARD, fg=FG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 6))
         text_area = tk.Frame(terminal, bg=FRAME)
         text_area.pack(fill="both", expand=True)
-        self.output = tk.Text(text_area, height=9, bg=FRAME, fg=FG,
-                              insertbackground=FG, font=("Consolas", 10),
-                              relief="flat", padx=10, pady=8, wrap="word", state="disabled")
-        scroll = tk.Scrollbar(text_area, command=self.output.yview)
-        self.output.configure(yscrollcommand=scroll.set)
+        self.command_output = tk.Text(text_area, height=6, bg=FRAME, fg=FG,
+                                      insertbackground=FG, font=("Consolas", 10),
+                                      relief="flat", padx=10, pady=8, wrap="word", state="disabled")
+        self.output = self.command_output
+        scroll = tk.Scrollbar(text_area, command=self.command_output.yview)
+        self.command_output.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
-        self.output.pack(side="left", fill="both", expand=True)
-        self.output.tag_configure("tx", foreground="#74D6F7")
-        self.output.tag_configure("rx", foreground="#A8F0C5")
-        self.output.tag_configure("vision", foreground="#63E6BE")
-        self.output.tag_configure("warn", foreground=AMBER)
-        self.output.tag_configure("info", foreground=MUTED)
-        self.output.tag_configure("err", foreground="#FF8792")
+        self.command_output.pack(side="left", fill="both", expand=True)
+        self.command_output.tag_configure("tx", foreground="#74D6F7")
+        self.command_output.tag_configure("rx", foreground="#A8F0C5")
+        self.command_output.tag_configure("vision", foreground="#63E6BE")
+        self.command_output.tag_configure("warn", foreground=AMBER)
+        self.command_output.tag_configure("info", foreground=MUTED)
+        self.command_output.tag_configure("err", foreground="#FF8792")
 
         entry_row = tk.Frame(terminal, bg=CARD)
         entry_row.pack(fill="x", pady=(8, 2))
@@ -291,17 +330,29 @@ class RoverHMI:
             except queue.Empty:
                 pass
 
-    def _write_log(self, message, tag="info"):
+    @staticmethod
+    def _append_text_widget(widget: tk.Text, line: str, tag: str):
+        widget.configure(state="normal")
+        widget.insert("end", f"{line}\n", tag)
+        # Acota memoria si la HMI permanece muchas horas abierta.
+        if int(widget.index("end-1c").split(".")[0]) > 1200:
+            widget.delete("1.0", "201.0")
+        widget.see("end")
+        widget.configure(state="disabled")
+
+    def _write_command_log(self, message: str, tag: str = "info"):
         if self.closing and not self.root.winfo_exists():
             return
         stamp = datetime.now().strftime("%H:%M:%S")
-        self.output.configure(state="normal")
-        self.output.insert("end", f"[{stamp}] {message}\n", tag)
-        # Acota memoria si la HMI permanece muchas horas abierta.
-        if int(self.output.index("end-1c").split(".")[0]) > 1200:
-            self.output.delete("1.0", "201.0")
-        self.output.see("end")
-        self.output.configure(state="disabled")
+        self._append_text_widget(self.command_output, f"[{stamp}] {message}", tag)
+
+    _write_log = _write_command_log
+
+    def _write_response_log(self, message: str, tag: str = "rx"):
+        if self.closing and not self.root.winfo_exists():
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._append_text_widget(self.response_output, f"[{stamp}] ➔  {message}", tag)
 
     def _submit(self, event=None):
         text = self.command_entry.get().strip()
@@ -357,7 +408,7 @@ class RoverHMI:
             self.nav_mode = "MANU"
             self.mode_label.configure(text="ALTO / CANCELADO")
         self.client.send_command(clean)
-        self._write_log(f"CLIENTE > {clean}", "tx")
+        self._write_command_log(f"[TX -> RPi] {clean}", "tx")
 
     def emergency_stop(self):
         self.send("ALTO")
@@ -368,13 +419,22 @@ class RoverHMI:
         return "break"
 
     def _help(self):
-        self._write_log("Comandos: MANU | AUTO [X1 Y1 [X2 Y2] [X3 Y3]] | META X1 Y1 [X2 Y2] [X3 Y3] | "
-                        "ADELANTE 40 | ATRAS 40 | GIRARD 30 | GIRARI 30 | GIROD 90 | GIROI 90 | "
-                        "BRAZO 90 120 | BRAZOEXT | BRAZOH | ESTADO | ALTO | SALIR", "info")
-        self._write_log("Visión Hu v2: CAPTURAR (foto + CSV directo con Temp/LDR, sin AJUSTAR previo) | "
-                        "AJUSTAR (opcional) | PLANTILLA <1-4> | RECARGAR_PLANTILLAS | CANCELAR | VISION_ESTADO.", "vision")
-        self._write_log("AUTO sin coordenadas solo activa modo AUTO. "
-                        "Para navegar hasta 3 waypoints: AUTO 0.4 0.3 0.8 0.6 1.1 0.3.", "info")
+        self._write_command_log(
+            "Comandos: MANU | AUTO [X1 Y1 [X2 Y2] [X3 Y3]] | META X1 Y1 [X2 Y2] [X3 Y3] | "
+            "ADELANTE 40 | ATRAS 40 | GIRARD 30 | GIRARI 30 | GIROD 90 | GIROI 90 | "
+            "BRAZO 90 120 | BRAZOEXT | BRAZOH | ESTADO (IMU, US, Temp, LDR) | ALTO | SALIR",
+            "info",
+        )
+        self._write_command_log(
+            "Visión Hu v2 (en cámara móvil del brazo): CAPTURAR (foto + CSV directo con Temp/LDR) | "
+            "AJUSTAR (opcional) | PLANTILLA <1-4> | RECARGAR_PLANTILLAS | CANCELAR | VISION_ESTADO.",
+            "vision",
+        )
+        self._write_command_log(
+            "AUTO sin coordenadas solo activa modo AUTO. "
+            "Para navegar hasta 3 waypoints: AUTO 0.4 0.3 0.8 0.6 1.1 0.3.",
+            "info",
+        )
 
     def _set_vision_badge(self, text: str, fg: str, capture_ready: bool = False):
         self.vision_badge.configure(text=text, fg=fg)
@@ -432,9 +492,11 @@ class RoverHMI:
             self.http_camera_errors["fija"] = ""
             self.http_camera_errors["movil"] = ""
             self._update_camera_status_label("fija")
-            self._update_camera_status_label("movil")
             if self.vision_info_label is not None:
-                self.vision_info_label.configure(text="Visión: sin conexión con /estado HTTP", fg=AMBER)
+                self.vision_info_label.configure(
+                    text="Cámara brazo / Visión: sin conexión con /estado HTTP",
+                    fg=AMBER,
+                )
             return
 
         if not self._http_connected:
@@ -449,14 +511,21 @@ class RoverHMI:
         self.http_camera_errors["fija"] = str(payload.get("fija_error") or "")
         self.http_camera_errors["movil"] = str(payload.get("movil_error") or "")
         self._update_camera_status_label("fija")
-        self._update_camera_status_label("movil")
 
         if self.vision_info_label is None:
             return
+
+        movil_err = self.http_camera_errors["movil"].strip()
+        if payload.get("movil_conectada"):
+            arm_status = "Cámara brazo: ACTIVA"
+        elif movil_err:
+            arm_status = f"Cámara brazo: SIN VIDEO ({movil_err})"
+        else:
+            arm_status = "Cámara brazo: SIN VIDEO"
+
         v = payload.get("vision")
         if not isinstance(v, dict) or not v.get("habilitada"):
-            err = payload.get("movil_error") or "Visión no configurada"
-            self.vision_info_label.configure(text=f"Visión: {err}", fg=MUTED)
+            self.vision_info_label.configure(text=f"{arm_status} | Visión no configurada", fg=MUTED)
             return
 
         plantillas = v.get("plantillas", 0)
@@ -471,7 +540,7 @@ class RoverHMI:
         else:
             det = "Sin marcador"
         captura = v.get("ultima_captura")
-        parts = [f"Plantillas: {plantillas}", f"Ajuste: {ajuste}", f"Detección: {det}"]
+        parts = [arm_status, f"Plantillas: {plantillas}", f"Ajuste: {ajuste}", f"Detección: {det}"]
         if captura:
             parts.append(f"Última: {captura}")
         if v.get("ultimo_error"):
@@ -527,7 +596,7 @@ class RoverHMI:
             elif "Modo MANU" in message or "Modo manual" in message:
                 self.mode_label.configure(text="MODO MANU")
             tag = self._update_vision_from_message(message, tag)
-            self._write_log(f"RASPBERRY < {message}", tag)
+            self._write_response_log(message, tag)
 
         latest_http = None
         has_http = False
@@ -585,7 +654,7 @@ class RoverHMI:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HMI con dos cámaras, visión y terminal del rover")
+    parser = argparse.ArgumentParser(description="HMI con cámara fija, visión del brazo en Pi y doble terminal UDP")
     parser.add_argument("--ip", default=SERVER_IP, help="IP de Raspberry para UDP")
     parser.add_argument("--port", type=int, default=SERVER_PORT, help="Puerto UDP original (2222)")
     parser.add_argument("--camera-host", default=None,

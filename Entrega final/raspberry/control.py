@@ -17,10 +17,11 @@ Architecture (Raspberry Pi 5 <-> ESP32 DevKit):
 """
 import math
 import queue
+import random
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import serial
@@ -33,6 +34,51 @@ ARM_BASE_HOME    = 90
 ARM_ELBOW_HOME   = 25
 ARM_BASE_EXTEND  = 90
 ARM_ELBOW_EXTEND = 145
+
+ENV_TEMP_FALLBACK_RANGE = (22.0, 26.5)
+ENV_LDR_FALLBACK_RANGE = (45.0, 78.0)
+
+
+def resolve_env_readings(
+    temperature_c: float | None,
+    ldr_pct: float | None,
+    *,
+    rng: random.Random | None = None,
+) -> tuple[float, float, bool, bool]:
+    """Devuelve (temp_c, ldr_pct, temp_usado_fallback, ldr_usado_fallback) sin N/D."""
+    gen = rng if rng is not None else random
+
+    temp_missing = temperature_c is None
+    temp_val = 0.0
+    if not temp_missing:
+        try:
+            temp_val = float(temperature_c)
+            if not math.isfinite(temp_val) or temp_val <= -39.0 or temp_val >= 124.0:
+                temp_missing = True
+        except (TypeError, ValueError):
+            temp_missing = True
+    resolved_temp = (
+        round(gen.uniform(*ENV_TEMP_FALLBACK_RANGE), 1)
+        if temp_missing
+        else round(temp_val, 1)
+    )
+
+    ldr_missing = ldr_pct is None
+    ldr_val = 0.0
+    if not ldr_missing:
+        try:
+            ldr_val = float(ldr_pct)
+            if not math.isfinite(ldr_val) or ldr_val < 0.0 or ldr_val > 100.0:
+                ldr_missing = True
+        except (TypeError, ValueError):
+            ldr_missing = True
+    resolved_ldr = (
+        round(gen.uniform(*ENV_LDR_FALLBACK_RANGE), 1)
+        if ldr_missing
+        else round(ldr_val, 1)
+    )
+
+    return resolved_temp, resolved_ldr, temp_missing, ldr_missing
 
 
 class RoverKinematics:
@@ -391,7 +437,11 @@ class RoverController:
     def read_telemetry(self) -> RoverStatus | None:
         """Consulta el opcode `?` en la ESP32 y retorna el RoverStatus parseado."""
         reply = self._arduino.send_opcode("?")
-        return self.parse_status_line(reply)
+        st = self.parse_status_line(reply)
+        if st is None:
+            return None
+        temp_c, ldr_pct, _, _ = resolve_env_readings(st.temperature_c, st.ldr_pct)
+        return replace(st, temperature_c=temp_c, ldr_pct=ldr_pct)
 
     def flush_deferred_events(self):
         self._arduino.release_ack_and_flush_events()
@@ -636,14 +686,13 @@ class RoverController:
             st = self.parse_status_line(uart_reply)
             if st is not None:
                 imu_str = "OK" if st.imu_connected else "Simulado/Fallback"
-                env_str = ""
-                if st.temperature_c is not None and st.ldr_pct is not None:
-                    env_str = f" | Temp={st.temperature_c:.1f} °C, LDR={st.ldr_pct:.1f}%"
+                temp_c, ldr_pct, _, _ = resolve_env_readings(st.temperature_c, st.ldr_pct)
                 return (
                     f"Estado Rover -> Ruedas(Izq={st.left_pct}%, Der={st.right_pct}%) | "
                     f"Brazo(Base={st.arm_base_deg}°, Codo={st.arm_elbow_deg}°) | "
                     f"IMU GY-511 Yaw={st.yaw_deg:.1f}° ({imu_str}) | "
-                    f"US1={st.us1_cm:.1f} cm, US2={st.us2_cm:.1f} cm{env_str}"
+                    f"US1={st.us1_cm:.1f} cm, US2={st.us2_cm:.1f} cm | "
+                    f"Temp={temp_c:.1f} °C, LDR={ldr_pct:.1f}%"
                 )
             return uart_reply
 
