@@ -275,6 +275,8 @@ class ArmVisionCameraHub:
                     last_logged_error = None
                     while not self._stop.is_set():
                         frame = camera.leer()
+                        if self.label.upper() == "FIJA":
+                            frame = cv2.rotate(frame, cv2.ROTATE_180)
                         # Picamera2 en RGB888 ya entrega orden BGR para OpenCV;
                         # solo permutar canales si se solicitó explícitamente.
                         if self.swap_rb:
