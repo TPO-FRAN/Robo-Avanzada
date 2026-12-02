@@ -12,7 +12,7 @@ Descripción de pruebas:
      - Modo inicial `MANU` ejecuta comandos manuales (`ADELANTE`, `ALTO`).
      - Conexión TCP de cámara y envío de pose JSON.
      - Cambio a `AUTO <x> <y>`, bloqueo de comandos manuales de ruedas, envío de `W l r` y parada
-       al llegar al radio `<= 0.20 m`.
+       al llegar al radio `<= 0.05 m`.
      - Pérdida de ArUco (`detected=False`) detiene el rover inmediatamente (`X`).
      - Evento ultrasónico `OBS` -> `CLR` pausa comandos `W` y replanifica.
      - `MANU` y `ALTO` cancelan inmediatamente una misión `AUTO` activa.
@@ -127,6 +127,21 @@ class TestCameraAnglesAndSteering(unittest.TestCase):
         l3, r3 = AutonomousNavigator.compute_wheel_speeds(0.5, 0.5, 0.0, 0.5, 0.0, 0.5)
         self.assertGreater(l3, 0)
         self.assertLess(r3, 0)
+
+    def test_proportional_slowdown_near_goal(self):
+        # Lejos de la meta (0.50 m > 0.35 m) debe avanzar más rápido que cerca (0.10 m)
+        l_far, r_far = AutonomousNavigator.compute_wheel_speeds(0.0, 0.0, 0.0, 0.50, 0.0, 0.50)
+        l_near, r_near = AutonomousNavigator.compute_wheel_speeds(0.0, 0.0, 0.0, 0.10, 0.0, 0.10)
+        self.assertIsInstance(l_far, int)
+        self.assertIsInstance(r_far, int)
+        self.assertIsInstance(l_near, int)
+        self.assertIsInstance(r_near, int)
+        self.assertGreater(l_far, l_near)
+        self.assertGreater(r_far, r_near)
+        self.assertGreaterEqual(l_near, 10)
+        self.assertLessEqual(l_far, 60)
+        self.assertGreaterEqual(r_near, 10)
+        self.assertLessEqual(r_far, 60)
 
 
 class RecordingController(RoverController):
@@ -243,8 +258,13 @@ class TestLoopbackAutonomousIntegration(unittest.TestCase):
             self._send_cam_pose(cam, 0.30, 0.20, 0.0, detected=True)
             time.sleep(0.25)
 
-            # Simular llegada dentro del radio de 20 cm
+            # A 8 cm (0.92 vs 1.00) todavía no debe detenerse (> 5 cm)
             self._send_cam_pose(cam, 0.92, 0.20, 0.0, detected=True)
+            time.sleep(0.20)
+            self.assertTrue(self.server.navigator.is_running)
+
+            # Simular llegada dentro del radio de 5 cm (4 cm <= 5 cm)
+            self._send_cam_pose(cam, 0.96, 0.20, 0.0, detected=True)
             deadline = time.monotonic() + 2.0
             while self.server.navigator.is_running and time.monotonic() < deadline:
                 time.sleep(0.05)
