@@ -36,7 +36,7 @@ DEFAULT_CELL_SIZE_M   = 0.20   # Tamaño de cada celda cuadrada (metros)
 DEFAULT_OBSTACLES: list[tuple[int, int]] = []
 
 ARUCO_YAW_OFFSET_DEG = 0.0     # Ajuste de montaje del marcador ArUco respecto al frente del rover
-GOAL_TOLERANCE_M     = 0.20    # Radio de llegada (20 cm, equivalente a Pruebas.py)
+GOAL_TOLERANCE_M     = 0.01    # Radio de llegada (20 cm, equivalente a Pruebas.py)
 WAYPOINT_TOLERANCE_M = 0.15    # Radio para avanzar al siguiente waypoint intermedio
 POSE_TIMEOUT_S       = 0.50    # Tiempo máximo sin detección válida antes de frenar
 CONTROL_HZ           = 10.0    # Frecuencia del lazo de control visual autónomo
