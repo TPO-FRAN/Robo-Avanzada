@@ -112,6 +112,8 @@ class HuVisionManager:
         self.last_label = ""
         self.last_error = ""
         self.last_capture = ""
+        self.last_capture_id = ""
+        self._captures: list[dict] = []
 
     @classmethod
     def accepts_command(cls, cmd: str) -> bool:
@@ -141,7 +143,38 @@ class HuVisionManager:
                 "last_label": self.last_label,
                 "last_error": self.last_error,
                 "last_capture": self.last_capture,
+                "last_capture_id": self.last_capture_id,
+                "captures_count": len(self._captures),
             }
+
+    def list_captures(self) -> list[dict]:
+        from urllib.parse import quote
+
+        with self._guard:
+            return [
+                {
+                    "capture_id": item["capture_id"],
+                    "filename": item["filename"],
+                    "image_url": f"/capturas/{quote(item['filename'])}",
+                    "row": dict(item["row"]),
+                }
+                for item in self._captures
+            ]
+
+    def get_capture_image_bytes(self, filename: str) -> bytes | None:
+        raw_name = str(filename or "").strip()
+        if not raw_name or Path(raw_name).name != raw_name or "/" in raw_name or "\\" in raw_name:
+            return None
+        if not raw_name.lower().endswith(".jpg"):
+            return None
+        root = self.capturas_dir.resolve()
+        candidate = (root / raw_name).resolve()
+        if candidate.parent != root or not candidate.is_file():
+            return None
+        try:
+            return candidate.read_bytes()
+        except OSError:
+            return None
 
     def _publish(self, message: str, address) -> None:
         try:
@@ -397,8 +430,18 @@ class HuVisionManager:
                     return
                 self.state = VisionState.CAPTURED
                 self.last_capture = path.name
+                self.last_capture_id = str(row["capture_id"])
                 self.last_label = row["figura"]
                 self.last_error = ""
+                self._captures.append(
+                    {
+                        "capture_id": str(row["capture_id"]),
+                        "filename": path.name,
+                        "row": dict(row),
+                    }
+                )
+                if len(self._captures) > 500:
+                    self._captures = self._captures[-500:]
 
             temp_str = f"{row['temperatura_c']}°C" if row["temperatura_c"] != "" else "N/D"
             ldr_str = f"{row['ldr_pct']}%" if row["ldr_pct"] != "" else "N/D"

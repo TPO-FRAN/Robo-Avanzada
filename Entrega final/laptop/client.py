@@ -23,9 +23,15 @@ from pathlib import Path
 
 SERVER_IP    = "172.32.227.240"
 SERVER_PORT  = 2222
+HTTP_PORT    = 8080
 MONITOR_PORT = 0  # 0 = conflict-free OS-assigned ephemeral UDP port
 BUF_SIZE     = 2048
 MAX_AUTO_WAYPOINTS = 3
+
+try:
+    from sample_sync import LaptopSampleSync
+except Exception:  # pragma: no cover - respaldo si se importa client.py fuera de laptop/
+    LaptopSampleSync = None
 
 
 def _disable_windows_udp_connreset(sock: socket.socket):
@@ -147,9 +153,13 @@ class RoverControlClient:
         server_port: int = SERVER_PORT,
         monitor_port: int = MONITOR_PORT,
         spawn_monitor: bool = True,
+        http_port: int = HTTP_PORT,
+        sync_samples: bool = True,
     ):
         resolved_ip = self._resolve_host(server_ip)
         self._server_addr   = (resolved_ip, server_port)
+        self._http_port     = int(http_port)
+        self._sync_samples  = bool(sync_samples)
         self._monitor_addr: tuple[str, int] | None = (
             ("127.0.0.1", monitor_port) if monitor_port > 0 else None
         )
@@ -169,10 +179,23 @@ class RoverControlClient:
         self._got_first_reply = threading.Event()
         self._nav_mode = "MANU"  # Modo por defecto: control manual cotidiano
         self._monitor_proc: subprocess.Popen | None = None
+        self._sample_sync = None
+        if self._sync_samples and LaptopSampleSync is not None:
+            self._sample_sync = LaptopSampleSync(
+                resolved_ip,
+                self._http_port,
+                on_saved=self._on_local_sample_saved,
+            )
         self._rx_thread = threading.Thread(
             target=self._udp_receiver_worker,
             daemon=True,
             name="UDPResponseForwarder",
+        )
+
+    def _on_local_sample_saved(self, img_path: Path, row: dict):
+        self._deliver_to_monitor(
+            f"[MUESTRA LOCAL] Guardada en laptop/muestras/: {img_path.name} + muestras.csv "
+            f"(Temp={row.get('temperatura_c', '')}°C, LDR={row.get('ldr_pct', '')}%)"
         )
 
     @staticmethod
@@ -226,6 +249,8 @@ class RoverControlClient:
                 self._wait_for_monitor_ready(timeout=3.0)
 
         self._rx_thread.start()
+        if self._sample_sync is not None:
+            self._sample_sync.start()
 
         # Register client address with Raspberry Pi server and check initial reachability
         try:
@@ -254,6 +279,8 @@ class RoverControlClient:
                     continue
 
                 self._got_first_reply.set()
+                if "[VISION] CAPTURA_GUARDADA" in msg and self._sample_sync is not None:
+                    self._sample_sync.trigger_sync()
                 self._deliver_to_monitor(msg)
             except (socket.timeout, ConnectionResetError):
                 continue
@@ -278,6 +305,8 @@ class RoverControlClient:
 
     def close(self):
         self._stop.set()
+        if self._sample_sync is not None:
+            self._sample_sync.stop()
         if self._rx_thread.is_alive():
             self._rx_thread.join(timeout=0.8)
         if self._is_monitor_alive() and self._monitor_addr is not None:
@@ -320,7 +349,7 @@ class RoverControlClient:
         print("    META <x1> <y1> [x2 y2] [x3 y3] Ej: META 1.50 0.60 (actualiza meta/ruta en AUTO)")
         print("-" * 74)
         print("  Sistema de Visión (Cámara móvil del brazo — Hu v2):")
-        print("    CAPTURAR                      Captura foto + CSV directo (Hu, figura, IMU, US, Temp, LDR)")
+        print("    CAPTURAR                      Guarda imagen + CSV (Temp/LDR/IMU/US) en laptop/muestras/")
         print("    AJUSTAR                       Centra el marcador naranja en la cámara (opcional)")
         print("    PLANTILLA <1-4>               Guarda plantilla (1:Cuadrado 2:Triangulo 3:Irr1 4:Irr2)")
         print("    RECARGAR_PLANTILLAS           Recarga las plantillas PNG desde disco")
@@ -452,6 +481,7 @@ def main():
     )
     parser.add_argument("--ip",           default=SERVER_IP,   help=f"IP de la Raspberry Pi 5 (default: {SERVER_IP})")
     parser.add_argument("--port",         type=int, default=SERVER_PORT,  help=f"Puerto UDP servidor (default: {SERVER_PORT})")
+    parser.add_argument("--http-port",    type=int, default=HTTP_PORT,    help=f"Puerto HTTP de capturas en Raspberry (default: {HTTP_PORT})")
     parser.add_argument("--monitor",      action="store_true", help="Ejecuta esta instancia como la Terminal 2 (Monitor de Respuestas)")
     parser.add_argument("--monitor-port", type=int, default=MONITOR_PORT, help="Puerto local del monitor (0 = automático libre)")
     parser.add_argument("--ack-port",     type=int, default=0,            help=argparse.SUPPRESS)
@@ -467,6 +497,7 @@ def main():
             server_port=args.port,
             monitor_port=args.monitor_port,
             spawn_monitor=not args.no_spawn,
+            http_port=args.http_port,
         )
         client.run_cli()
 

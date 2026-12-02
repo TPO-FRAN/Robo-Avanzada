@@ -576,6 +576,132 @@ class TestVisionHuIntegration(unittest.TestCase):
         txt, color = laptop_main.RoverHMI._format_camera_status("SIN VIDEO: esperando cámara", "Sin cámara")
         self.assertEqual(txt, "SIN VIDEO (503): Sin cámara")
         self.assertEqual(color, laptop_main.AMBER)
+        self.assertTrue((LAPTOP_DIR / "muestras").is_dir())
+
+    def test_sample_sync_saves_object_timestamp_image_and_csv_in_muestras(self):
+        from sample_sync import LaptopSampleSync
+        from datetime import datetime, timezone
+        from vision_hu.capture import save_capture
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            detector = HuShapeDetector()
+            sq = _make_square_frame()
+            analysis = None
+            for _ in range(4):
+                analysis = detector.analyze(sq, update_tracker=True)
+
+            ts = datetime(2026, 12, 2, 14, 15, 32, 456000, tzinfo=timezone.utc)
+            st = RoverStatus(
+                yaw_deg=88.5,
+                us1_cm=34.2,
+                us2_cm=41.7,
+                arm_base_deg=95,
+                arm_elbow_deg=60,
+                temperature_c=24.8,
+                ldr_pct=62.3,
+            )
+            p_sq, r_sq = save_capture(
+                sq,
+                ts,
+                analysis.primary,
+                st,
+                folder=base / "direct_capturas",
+                csv_path=base / "direct.csv",
+            )
+            self.assertEqual(p_sq.name, "Cuadrado_20261202_141532_456.jpg")
+            self.assertEqual(r_sq["imagen_path"], "direct_capturas/Cuadrado_20261202_141532_456.jpg")
+
+            blank = np.zeros((480, 640, 3), dtype=np.uint8)
+            p_none, _ = save_capture(
+                blank,
+                ts,
+                None,
+                st,
+                folder=base / "direct_capturas",
+                csv_path=base / "direct.csv",
+            )
+            self.assertEqual(p_none.name, "SIN_MARCADOR_20261202_141532_456.jpg")
+
+            ctrl = _SimController()
+            ctrl.start()
+            done = threading.Event()
+            vm = HuVisionManager(
+                ctrl,
+                notify=lambda msg, addr: done.set() if "CAPTURA_GUARDADA" in msg else None,
+                snapshot_provider=lambda max_age_s=2.0: (sq, analysis, time.monotonic()),
+                detector=detector,
+                capturas_dir=base / "pi_capturas",
+                csv_path=base / "pi_resultados.csv",
+            )
+            http_srv = HMIImageServer(
+                rover_udp_server=None,
+                ip="127.0.0.1",
+                port=0,
+                vision_manager=vm,
+            )
+            http_srv._thread.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                vm.handle_command("CAPTURAR", ("127.0.0.1", 5555))
+                self.assertTrue(done.wait(timeout=3.0))
+
+                with opener.open(
+                    Request(f"http://127.0.0.1:{http_srv.port}/estado"),
+                    timeout=2.0,
+                ) as resp:
+                    estado = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(estado["vision"]["capturas_total"], 1)
+                self.assertTrue(estado["vision"]["ultima_captura"].startswith("Cuadrado_"))
+
+                with self.assertRaises(HTTPError) as trav_ctx:
+                    opener.open(
+                        Request(f"http://127.0.0.1:{http_srv.port}/capturas/..%2Fconfig.json"),
+                        timeout=2.0,
+                    )
+                self.assertEqual(trav_ctx.exception.code, 404)
+                trav_ctx.exception.close()
+
+                muestras_dir = base / "laptop_muestras"
+                saved_notifications: list[str] = []
+                syncer = LaptopSampleSync(
+                    "127.0.0.1",
+                    http_srv.port,
+                    muestras_dir=muestras_dir,
+                    on_saved=lambda p, row: saved_notifications.append(p.name),
+                )
+                first_batch = syncer.sync_once()
+                self.assertEqual(len(first_batch), 1)
+                img_path, row = first_batch[0]
+                self.assertTrue(img_path.is_file())
+                self.assertTrue(re.match(r"^Cuadrado_\d{8}_\d{6}_\d{3}\.jpg$", img_path.name))
+                self.assertEqual(row["imagen_path"], img_path.name)
+                self.assertEqual(saved_notifications, [img_path.name])
+
+                self.assertEqual(syncer.sync_once(), [])
+
+                syncer_restarted = LaptopSampleSync(
+                    "127.0.0.1",
+                    http_srv.port,
+                    muestras_dir=muestras_dir,
+                )
+                self.assertEqual(syncer_restarted.sync_once(), [])
+
+                with (muestras_dir / "muestras.csv").open(newline="", encoding="utf-8") as handle:
+                    rows = list(csv.DictReader(handle))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(set(rows[0]), set(COLUMNS))
+                self.assertTrue(rows[0]["timestamp"])
+                self.assertEqual(rows[0]["temperatura_c"], "24.5")
+                self.assertEqual(rows[0]["ldr_pct"], "65.0")
+                self.assertTrue((muestras_dir / rows[0]["imagen_path"]).is_file())
+            finally:
+                http_srv._http.shutdown()
+                http_srv._http.server_close()
+                if http_srv._thread.is_alive():
+                    http_srv._thread.join(timeout=1.0)
+                vm.shutdown()
+                ctrl.stop()
 
 
 if __name__ == "__main__":

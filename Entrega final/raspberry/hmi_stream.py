@@ -16,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 class ArmVisionCameraHub:
@@ -75,6 +75,8 @@ class ArmVisionCameraHub:
             "centrado": False,
             "estado": "INACTIVO" if self.vision_enabled else "DESACTIVADA",
             "ultima_captura": "",
+            "ultima_captura_id": "",
+            "capturas_total": 0,
             "ultimo_error": "",
         }
 
@@ -140,6 +142,8 @@ class ArmVisionCameraHub:
                 vm_status = vm.get_overlay_status()
                 status["estado"] = vm_status.get("state", status["estado"])
                 status["ultima_captura"] = vm_status.get("last_capture", "")
+                status["ultima_captura_id"] = vm_status.get("last_capture_id", "")
+                status["capturas_total"] = vm_status.get("captures_count", 0)
                 if vm_status.get("last_error"):
                     status["ultimo_error"] = vm_status["last_error"]
             except Exception:
@@ -380,21 +384,42 @@ class HMIImageServer:
 
             def do_GET(self):
                 path = urlsplit(self.path).path
+                if path == "/capturas":
+                    vm = owner._get_vision_manager()
+                    items = vm.list_captures() if vm is not None else []
+                    self._send(
+                        200,
+                        json.dumps({"capturas": items}, ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8",
+                    )
+                    return
+                if path.startswith("/capturas/"):
+                    filename = unquote(path[len("/capturas/") :])
+                    vm = owner._get_vision_manager()
+                    img_bytes = vm.get_capture_image_bytes(filename) if vm is not None else None
+                    if img_bytes is None:
+                        self._send(404, b"Captura no encontrada", "text/plain; charset=utf-8")
+                    else:
+                        self._send(200, img_bytes, "image/jpeg")
+                    return
                 if path == "/fija.jpg":
                     payload = owner._fixed_image()
                 elif path in ("/movil.jpg", "/brazo.jpg"):
                     payload = owner.mobile.get_jpeg() if owner.mobile else None
                 elif path in ("/", "/estado"):
                     pose = owner.rover.get_camera_pose() if owner.rover is not None else {}
+                    vm = owner._get_vision_manager()
                     if owner.mobile is not None:
                         vision_info = owner.mobile.get_vision_status()
-                    elif owner._vision_manager is not None:
-                        vm_st = owner._vision_manager.get_overlay_status()
+                    elif vm is not None:
+                        vm_st = vm.get_overlay_status()
                         vision_info = {
                             "habilitada": True,
                             "motor": "prueba_vision_hu_v2",
                             "estado": vm_st.get("state", "INACTIVO"),
                             "ultima_captura": vm_st.get("last_capture", ""),
+                            "ultima_captura_id": vm_st.get("last_capture_id", ""),
+                            "capturas_total": vm_st.get("captures_count", 0),
                             "ultimo_error": vm_st.get("last_error", ""),
                         }
                     else:
@@ -416,7 +441,7 @@ class HMIImageServer:
                         if owner.mobile
                         else "Configura --mobile-usb o --mobile-csi",
                         "vision": vision_info,
-                        "endpoints": ["/fija.jpg", "/movil.jpg", "/estado"],
+                        "endpoints": ["/fija.jpg", "/movil.jpg", "/estado", "/capturas"],
                     }
                     self._send(
                         200,
@@ -445,6 +470,13 @@ class HMIImageServer:
 
     def _fixed_image(self):
         return self.fixed.get_jpeg() if self.fixed else None
+
+    def _get_vision_manager(self):
+        if self._vision_manager is not None:
+            return self._vision_manager
+        if self.mobile is not None:
+            return self.mobile._vision_manager
+        return None
 
     def start(self):
         if self.fixed:

@@ -27,6 +27,7 @@ except ImportError as exc:
     raise SystemExit("Falta Pillow. Instala con: python -m pip install pillow") from exc
 
 from client import RoverControlClient, SERVER_IP, SERVER_PORT
+from sample_sync import LaptopSampleSync, MUESTRAS_DIR
 
 BG = "#0B1220"
 CARD = "#152238"
@@ -45,7 +46,7 @@ class HMIControlClient(RoverControlClient):
     def __init__(self, server_ip: str, server_port: int, on_response):
         self.on_response = on_response
         super().__init__(server_ip=server_ip, server_port=server_port,
-                         spawn_monitor=False)
+                         spawn_monitor=False, sync_samples=False)
 
     def _deliver_to_monitor(self, msg: str):
         # El hilo de red NUNCA toca widgets de Tkinter.
@@ -162,6 +163,7 @@ class RoverHMI:
         self.http_camera_errors = {"fija": "", "movil": ""}
         self._http_connected = False
         self._http_had_disconnect = False
+        self._last_seen_capture_id = ""
         self.workers = {}
         self.vision_info_label = None
 
@@ -181,6 +183,14 @@ class RoverHMI:
         self.status_poller = StatusPoller(f"http://{host}:{http_port}/estado")
         self.status_poller.start()
 
+        self.sample_sync = LaptopSampleSync(
+            host,
+            http_port,
+            muestras_dir=MUESTRAS_DIR,
+            on_saved=self._on_local_sample_saved,
+        )
+        self.sample_sync.start()
+
         threading.Thread(target=self._start_client, name="HMI-UDP", daemon=True).start()
         self.root.after(70, self._refresh)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -188,7 +198,7 @@ class RoverHMI:
         self._write_command_log("HMI iniciada. Terminal dividida estilo client.py activa.", "info")
         self._write_command_log("Usa MANU para control manual; AUTO X Y para una meta en metros.", "info")
         self._write_command_log(
-            "Visión Hu v2 (en cámara móvil del brazo): CAPTURAR guarda foto+CSV directo (Temp/LDR); AJUSTAR es opcional.",
+            f"Visión Hu v2 (cámara del brazo): CAPTURAR guarda imagen+CSV local en {MUESTRAS_DIR / 'muestras.csv'}.",
             "info",
         )
         self.command_entry.focus_set()
@@ -319,6 +329,13 @@ class RoverHMI:
             self.client.start()  # Incluye PING inicial y receptor asíncrono.
         except Exception as exc:
             self._receive_message(f"[ERROR CLIENTE] {exc}")
+
+    def _on_local_sample_saved(self, img_path, row: dict):
+        # Hilo de LaptopSampleSync: solo encolar hacia _refresh(), nunca tocar widgets Tk aquí.
+        self._receive_message(
+            f"[MUESTRA LOCAL] Guardada en muestras/: {img_path.name} + muestras.csv "
+            f"(Temp={row.get('temperatura_c', '')}°C, LDR={row.get('ldr_pct', '')}%)"
+        )
 
     def _receive_message(self, msg):
         try:
@@ -540,6 +557,10 @@ class RoverHMI:
         else:
             det = "Sin marcador"
         captura = v.get("ultima_captura")
+        captura_id = str(v.get("ultima_captura_id") or "")
+        if captura_id and captura_id != self._last_seen_capture_id:
+            self._last_seen_capture_id = captura_id
+            self.sample_sync.trigger_sync()
         parts = [arm_status, f"Plantillas: {plantillas}", f"Ajuste: {ajuste}", f"Detección: {det}"]
         if captura:
             parts.append(f"Última: {captura}")
@@ -596,6 +617,8 @@ class RoverHMI:
             elif "Modo MANU" in message or "Modo manual" in message:
                 self.mode_label.configure(text="MODO MANU")
             tag = self._update_vision_from_message(message, tag)
+            if "[VISION] CAPTURA_GUARDADA" in message:
+                self.sample_sync.trigger_sync()
             self._write_response_log(message, tag)
 
         latest_http = None
@@ -640,6 +663,7 @@ class RoverHMI:
             return
         self._write_log("Cerrando HMI: enviando ALTO de seguridad...", "err")
         self.closing = True
+        self.sample_sync.stop()
         self.status_poller.stop()
         for worker in self.workers.values():
             worker.stop()

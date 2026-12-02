@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import uuid
 
 try:
@@ -95,6 +96,12 @@ def _resolve_env_values(temp_val, ldr_val) -> tuple[float, float]:
     return resolved_temp, resolved_ldr
 
 
+def sanitize_object_name(label: str) -> str:
+    """Normaliza el nombre del objeto detectado para usarlo de forma segura en archivos."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(label or "").strip()).strip("_")
+    return cleaned or "SIN_MARCADOR"
+
+
 def save_capture(
     frame_bgr: np.ndarray,
     acquired_at: datetime,
@@ -108,18 +115,6 @@ def save_capture(
 ) -> tuple[Path, dict]:
     if acquired_at.tzinfo is None:
         raise ValueError("El timestamp de adquisición debe llevar zona horaria")
-
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    id_value = f"CAP_{acquired_at:%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:6]}"
-    path = folder / f"{id_value}.jpg"
-    temp = folder / f"{id_value}.tmp.jpg"
-
-    ok, encoded = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
-    if not ok:
-        raise IOError("No se pudo codificar fotografía")
-    temp.write_bytes(encoded.tobytes())
-    temp.replace(path)
 
     if target is not None:
         figura = target.label
@@ -140,6 +135,22 @@ def save_capture(
         area_str = ""
         hu_vals = {f"hu_{i}": "" for i in range(1, 8)}
 
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    ts_tag = f"{acquired_at:%Y%m%d_%H%M%S}_{acquired_at.microsecond // 1000:03d}"
+    base_id = f"{sanitize_object_name(figura)}_{ts_tag}"
+    id_value = base_id
+    if (folder / f"{id_value}.jpg").exists():
+        id_value = f"{base_id}_{uuid.uuid4().hex[:4]}"
+    path = folder / f"{id_value}.jpg"
+    temp = folder / f"{id_value}.tmp.jpg"
+
+    ok, encoded = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
+    if not ok:
+        raise IOError("No se pudo codificar fotografía")
+    temp.write_bytes(encoded.tobytes())
+    temp.replace(path)
+
     yaw_val = getattr(telemetry, "yaw_deg", None) if telemetry is not None else None
     us1_val = getattr(telemetry, "us1_cm", None) if telemetry is not None else None
     us2_val = getattr(telemetry, "us2_cm", None) if telemetry is not None else None
@@ -148,6 +159,12 @@ def save_capture(
     temp_val, ldr_val = _resolve_env_values(temp_raw, ldr_raw)
     base_val = getattr(telemetry, "arm_base_deg", None) if telemetry is not None else None
     elbow_val = getattr(telemetry, "arm_elbow_deg", None) if telemetry is not None else None
+
+    csv_parent = Path(csv_path).resolve().parent
+    try:
+        imagen_rel = path.resolve().relative_to(csv_parent).as_posix()
+    except ValueError:
+        imagen_rel = path.name
 
     row = {
         "capture_id": id_value,
@@ -168,7 +185,7 @@ def save_capture(
         "brazo_base_deg": "" if base_val is None else int(base_val),
         "brazo_codo_deg": "" if elbow_val is None else int(elbow_val),
         "estado_ajuste": estado_ajuste,
-        "imagen_path": (Path("capturas") / path.name).as_posix(),
+        "imagen_path": imagen_rel,
     }
 
     try:
