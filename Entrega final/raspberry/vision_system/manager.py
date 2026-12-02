@@ -20,12 +20,37 @@ from .servo_adjust import calculate_servo_target
 from .states import VisionState
 from .tracking import TargetTracker
 
+class _SharedCameraView:
+    """Adaptador context manager para leer frames crudos desde un hub compartido sin reabrir la cámara."""
+
+    def __init__(self, provider, timeout: float = 2.0):
+        self._provider = provider
+        self._timeout = timeout
+        self._last_ts = 0.0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return None
+
+    def leer(self):
+        result = self._provider(after_ts=self._last_ts, timeout=self._timeout)
+        if result is None:
+            raise RuntimeError('No se recibió un fotograma reciente de la cámara móvil compartida.')
+        frame, ts = result
+        self._last_ts = ts
+        return frame
+
+
 class VisionManager:
     COMMANDS=frozenset({'AJUSTAR','CAPTURAR','CANCELAR','VISION_ESTADO'})
 
-    def __init__(self,controller,notify=None):
+    def __init__(self,controller,notify=None,frame_provider=None,camera_override=None):
         self.hw=HardwareAdapter(controller)
         self.notify=notify if notify is not None else (lambda msg,addr: print(msg))
+        self._frame_provider=frame_provider
+        self._camera_override=camera_override
         self._guard=threading.RLock()
         self._cancel=threading.Event()
         self._thread=None
@@ -33,6 +58,34 @@ class VisionManager:
         self.last_label=''
         self.ready_at=None
         self.last_error=''
+        self.last_capture=''
+
+    def set_notify(self,notify):
+        with self._guard:
+            self.notify=notify if notify is not None else (lambda msg,addr: print(msg))
+
+    def set_frame_provider(self,frame_provider,camera_override=None):
+        with self._guard:
+            self._frame_provider=frame_provider
+            if camera_override is not None or frame_provider is None:
+                self._camera_override=camera_override
+
+    def get_overlay_status(self)->dict:
+        with self._guard:
+            return {
+                'state': self.state.value,
+                'last_label': self.last_label,
+                'last_error': self.last_error,
+                'last_capture': self.last_capture,
+            }
+
+    def _load_cfg(self):
+        return load_config(camera_override=self._camera_override)
+
+    def _open_camera(self,cfg):
+        if self._frame_provider is not None:
+            return _SharedCameraView(self._frame_provider)
+        return CamaraMovil(usb=cfg.usb,csi=cfg.csi,ancho=cfg.width,alto=cfg.height)
 
     @classmethod
     def accepts_command(cls,cmd:str)->bool:
@@ -72,7 +125,7 @@ class VisionManager:
             if self.state in (VisionState.ADJUSTING,VisionState.CAPTURING) or (self._thread and self._thread.is_alive()):
                 return '[VISION][ERROR] Espera a que finalice el trabajo anterior'
             try:
-                cfg=load_config()
+                cfg=self._load_cfg()
             except Exception as exc:
                 return f'[VISION][ERROR] Configuración de cámara: {exc}'
             if cfg.adjust_enabled:
@@ -124,13 +177,13 @@ class VisionManager:
     def _run_adjust(self,address):
         success=False
         try:
-            cfg=load_config()
+            cfg=self._load_cfg()
             classifier=ShapeClassifier()
             tracker=TargetTracker(cfg.max_target_jump_px)
             n_stable=0
             last_label=''
             deadline=time.monotonic()+cfg.max_adjust_seconds
-            with CamaraMovil(usb=cfg.usb,csi=cfg.csi,ancho=cfg.width,alto=cfg.height) as camera:
+            with self._open_camera(cfg) as camera:
                 while not self._cancel.is_set() and time.monotonic()<deadline:
                     frame=camera.leer()
                     feat=self._analyze(frame,cfg,tracker)
@@ -179,14 +232,14 @@ class VisionManager:
 
     def _run_capture(self,address):
         try:
-            cfg=load_config()
+            cfg=self._load_cfg()
             if self._cancel.is_set():
                 return
             classifier=ShapeClassifier()
             if cfg.require_model_for_capture and not classifier.trained:
                 raise RuntimeError('Falta entrenar el perceptrón: models/perceptron.joblib')
             tracker=TargetTracker(cfg.max_target_jump_px)
-            with CamaraMovil(usb=cfg.usb,csi=cfg.csi,ancho=cfg.width,alto=cfg.height) as camera:
+            with self._open_camera(cfg) as camera:
                 # Desechar algunos fotogramas y leer telemetría ANTES de la captura.
                 camera.leer(); camera.leer()
                 telemetry=self.hw.read_status(require_sensors=True)
@@ -214,6 +267,7 @@ class VisionManager:
                     return
                 self.state=VisionState.CAPTURED
                 self.ready_at=None
+                self.last_capture=path.name
             self._publish(f'[VISION] CAPTURA_GUARDADA | {path.name} | CSV actualizado',address)
         except Exception as exc:
             self._failed(exc,address)

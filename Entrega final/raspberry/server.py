@@ -38,6 +38,9 @@ _MANUAL_DRIVE_VERBS = frozenset({
     "GIRARD", "GIRARI", "TURN-RIGHT", "TURN-LEFT", "RIGHT", "LEFT", "TURN", "GIRAR",
     "GIROD", "GIROI",
 })
+_VISION_SAFE_VERBS = frozenset({
+    "AJUSTAR", "CAPTURAR", "CANCELAR", "VISION_ESTADO", "ESTADO", "STATUS", "PING",
+})
 
 
 def _disable_windows_udp_connreset(sock: socket.socket):
@@ -63,12 +66,14 @@ class UDPRoverServer:
         udp_port: int = UDP_PORT,
         camera_port: int = CAMERA_TCP_PORT,
         planner: AStarPlanner | None = None,
+        vision_manager=None,
     ):
         """Inicializa sockets UDP/TCP, estado de cámara, modo MANU por defecto e hilos trabajadores."""
         self.controller  = controller
         self.udp_ip      = udp_ip
         self.udp_port    = udp_port
         self.camera_port = camera_port
+        self.vision_manager = vision_manager
 
         self._q: queue.Queue[tuple[str, tuple[str, int]]] = queue.Queue()
         self._stop = threading.Event()
@@ -156,6 +161,14 @@ class UDPRoverServer:
         """Retorna el último frame JPEG en base64 enviado por CamaraBueno.py (sin decodificar)."""
         with self._cam_lock:
             return self._latest_image_b64
+
+    def set_vision_manager(self, vision_manager):
+        """Asocia o reemplaza el coordinador de visión de la cámara móvil."""
+        self.vision_manager = vision_manager
+
+    def send_udp(self, text: str, addr: tuple[str, int]):
+        """Envía de forma thread-safe un mensaje UDP hacia un cliente específico."""
+        self._send_udp(str(text), addr)
 
     def _flush_pending_commands(self):
         """Flushes unexecuted commands when an emergency STOP arrives."""
@@ -255,9 +268,14 @@ class UDPRoverServer:
                         self._last_client_addr = addr
                     print(f"[UDP RX] '{cmd}' desde {addr[0]}:{addr[1]}")
                     upper_cmd = cmd.upper()
+                    first = cmd.replace(",", " ").split()[0].upper()
                     if self.controller.is_emergency_stop(cmd) or upper_cmd == "MANU":
                         self.navigator.cancel(stop_rover=False)
+                        if self.vision_manager is not None:
+                            self.vision_manager.cancel("ALTO/MANU solicitado por operador")
                         self._flush_pending_commands()
+                    elif self.vision_manager is not None and first not in _VISION_SAFE_VERBS:
+                        self.vision_manager.cancel("Comando manual o de navegación recibido")
                     self._q.put((cmd, addr))
             except (socket.timeout, ConnectionResetError):
                 continue
@@ -369,7 +387,23 @@ class UDPRoverServer:
                 if cmd.upper() == "PING":
                     pose = self.get_camera_pose()
                     cam_str = "Cámara ON" if pose["connected"] else "Cámara OFF"
-                    reply = f"Conectado al Rover (Raspberry Pi 5 lista | Modo={self.nav_mode} | {cam_str})"
+                    vision_str = (
+                        f" | Visión={self.vision_manager.state.value}"
+                        if self.vision_manager is not None
+                        else ""
+                    )
+                    reply = f"Conectado al Rover (Raspberry Pi 5 lista | Modo={self.nav_mode} | {cam_str}{vision_str})"
+                elif self.vision_manager is not None and self.vision_manager.accepts_command(cmd):
+                    op = cmd.strip().upper()
+                    if op == "CANCELAR":
+                        self.navigator.cancel(stop_rover=False)
+                        with self._mode_lock:
+                            self._nav_mode = "MANU"
+                        reply = self.vision_manager.handle_command(cmd, addr)
+                    elif op in ("AJUSTAR", "CAPTURAR") and self.nav_mode == "AUTO":
+                        reply = "[VISION][ERROR] Modo AUTO activo: cambia a MANU antes de usar AJUSTAR/CAPTURAR"
+                    else:
+                        reply = self.vision_manager.handle_command(cmd, addr)
                 else:
                     mode_reply = self._handle_navigation_mode_command(cmd)
                     if mode_reply is not None:
@@ -417,6 +451,8 @@ class UDPRoverServer:
     def shutdown(self):
         """Cancela navegación autónoma, detiene los 3 hilos de red y cierra los sockets."""
         print("\n[SERVER] Cerrando servidor UDP/TCP...")
+        if self.vision_manager is not None:
+            self.vision_manager.shutdown()
         self.navigator.cancel(stop_rover=False)
         self._stop.set()
         self._t1.join(timeout=1.0)

@@ -33,16 +33,46 @@ class VisionConfig:
     require_model_for_capture: bool
 
 
-def load_config(path: Path = CONFIG_PATH) -> VisionConfig:
-    d = json.loads(path.read_text(encoding='utf-8'))
+def read_configured_camera(path: Path = CONFIG_PATH) -> tuple[int | str | None, int | None]:
+    """Lee únicamente la fuente de cámara móvil configurada en config.json, sin fallar si es 'unset'."""
+    try:
+        d = json.loads(Path(path).read_text(encoding='utf-8'))
+        camera = d.get('camera', {})
+    except Exception:
+        return None, None
+    src = str(camera.get('type', '')).lower()
+    if src == 'usb' and camera.get('usb') is not None:
+        return camera['usb'], None
+    if src == 'csi' and camera.get('csi') is not None:
+        try:
+            return None, int(camera['csi'])
+        except (TypeError, ValueError):
+            return None, None
+    return None, None
+
+
+def load_config(
+    path: Path = CONFIG_PATH,
+    *,
+    camera_override: tuple[str, int | str] | None = None,
+) -> VisionConfig:
+    d = json.loads(Path(path).read_text(encoding='utf-8'))
     camera = d['camera']
-    src = camera['type'].lower()
-    if src not in ('usb','csi','unset'):
-        raise ValueError('camera.type debe ser usb, csi o unset')
-    if src == 'unset':
-        raise RuntimeError('Configura cámara móvil en vision_system/config.json (no se selecciona cámara por defecto)')
-    usb = camera.get('usb') if src=='usb' else None
-    csi = camera.get('csi') if src=='csi' else None
+    if camera_override is not None:
+        src = str(camera_override[0]).lower()
+        dev = camera_override[1]
+        if src not in ('usb', 'csi') or dev is None:
+            raise ValueError('camera_override debe ser ("usb", ruta/indice) o ("csi", indice)')
+        usb = dev if src == 'usb' else None
+        csi = int(dev) if src == 'csi' else None
+    else:
+        src = camera['type'].lower()
+        if src not in ('usb','csi','unset'):
+            raise ValueError('camera.type debe ser usb, csi o unset')
+        if src == 'unset':
+            raise RuntimeError('Configura cámara móvil en vision_system/config.json (no se selecciona cámara por defecto)')
+        usb = camera.get('usb') if src=='usb' else None
+        csi = camera.get('csi') if src=='csi' else None
     if (usb is None) == (csi is None):
         raise ValueError('Indica EXCLUSIVAMENTE la cámara móvil USB o CSI')
     j = d['adjust']['jacobian_px_per_degree']

@@ -96,7 +96,7 @@ constexpr uint16_t US_TIMEOUT_US     = 15000U;
 constexpr uint16_t OBS_TRIG_MM       = 130U; // 13.0 cm
 constexpr uint16_t OBS_CLEAR_MM      = 170U; // 17.0 cm
 constexpr uint8_t  TURN_MAX_SPD      = 85,   TURN_MIN_SPD = 30;
-constexpr uint8_t  TURN_CAL_SPD      = 60;
+constexpr uint8_t  TURN_CAL_SPD      = 80;
 constexpr int16_t  TURN_SLOW_DDEG    = 250;  // Linear ramp in last 25.0 deg
 constexpr uint32_t BRAKE_PULSE_MS    = 80UL; // Active L298N short-brake duration before coast
 constexpr int8_t   ZONA_MUERTA       = 5;    // |pct| below this stops wheel
@@ -105,19 +105,19 @@ constexpr int8_t   ZONA_MUERTA       = 5;    // |pct| below this stops wheel
 // Cambia HDG_TOLERANCIA_DEG para ajustar fácilmente el umbral de desviación (°)
 // antes de aplicar corrección diferencial (también ajustable en vivo con `H T <deg>`).
 constexpr bool     HDG_DEFAULT_ENABLED = true;   // true = corrección activa al encender
-constexpr float    HDG_TOLERANCIA_DEG  = 2.50f;  // Tolerancia / umbral de corrección en grados (0.0..15.0)
+constexpr float    HDG_TOLERANCIA_DEG  = 0.30f;  // Tolerancia / umbral de corrección en grados (0.0..15.0)
 constexpr uint32_t HDG_LOCK_DELAY_MS   = 100UL;  // Espera inicial (ms) para asentamiento de corriente DC
-constexpr float    HDG_KP              = 1.80f;  // Ganancia proporcional (% diferencial por grado)
-constexpr float    HDG_KI              = 0.00f;  // Ganancia integral (%/(deg*s), 0 = PD sin sesgo acumulado)
-constexpr float    HDG_KD              = 0.15f;  // Ganancia derivativa filtrada (amortigua sobrepaso)
+constexpr float    HDG_KP              = 6.00f;  // Ganancia proporcional (% diferencial por grado)
+constexpr float    HDG_KI              = 0.25f;  // Ganancia integral (%/(deg*s))
+constexpr float    HDG_KD              = 0.50f;  // Ganancia derivativa filtrada (amortigua sobrepaso)
 constexpr float    HDG_I_MAX           = 18.0f;  // Límite anti-windup del término integral (%)
-constexpr float    HDG_U_MAX           = 35.0f;  // Corrección diferencial máxima |Der - Izq| (%)
+constexpr float    HDG_U_MAX           = 60.0f;  // Corrección diferencial máxima |Der - Izq| (%)
 constexpr float    HDG_MAX_ERR_DEG     = 60.0f;  // Tope de error angular procesado por seguridad (°)
 
 // ── Controlador PID de Giro en Lazo Cerrado (TurnPid) & Pruebas ──────────────
-constexpr float    TURN_DEFAULT_KP       = 1.90f;  // Ganancia proporcional de giro (% / deg)
-constexpr float    TURN_DEFAULT_KI       = 0.45f;  // Ganancia integral de giro (% / (deg*s))
-constexpr float    TURN_DEFAULT_KD       = 0.20f;  // Ganancia derivativa filtrada de giro
+constexpr float    TURN_DEFAULT_KP       = 2.10f;  // Ganancia proporcional de giro (% / deg)
+constexpr float    TURN_DEFAULT_KI       = 0.55f;  // Ganancia integral de giro (% / (deg*s))
+constexpr float    TURN_DEFAULT_KD       = 0.18f;  // Ganancia derivativa filtrada de giro
 constexpr float    TURN_DEFAULT_TOL_DEG  = 2.25f;  // Tolerancia de asentamiento (°; <= 2.5% en 90°)
 constexpr float    TURN_MIN_TOL_DEG      = 2.00f;  // Piso mínimo de tolerancia por ruido GY-511 (°)
 constexpr uint32_t TURN_SETTLE_MS        = 250UL;  // Ventana continua dentro de tolerancia (ms)
@@ -162,10 +162,10 @@ struct MotorCal {
 
 constexpr MotorCal DEFAULT_MOTOR_CAL[NUM_WHEELS] = {
   // pinA,     pinB,     chA, chB, inv, minPct, maxPct
-  { PIN_FL_A, PIN_FL_B, 0,   1,   0,   28,     100 }, // 0: FL (L298N Mini Left A)
-  { PIN_RL_A, PIN_RL_B, 2,   3,   0,   28,     100 }, // 1: RL (L298N Mini Left B)
-  { PIN_FR_A, PIN_FR_B, 4,   5,   1,   28,     100 }, // 2: FR (L298N Mini Right A)
-  { PIN_RR_A, PIN_RR_B, 6,   7,   1,   28,     100 }  // 3: RR (L298N Mini Right B)
+  { PIN_FL_A, PIN_FL_B, 0,   1,   0,   35,     100 }, // 0: FL (L298N Mini Left A)
+  { PIN_RL_A, PIN_RL_B, 2,   3,   0,   35,     100 }, // 1: RL (L298N Mini Left B)
+  { PIN_FR_A, PIN_FR_B, 4,   5,   1,   35,      78 }, // 2: FR (L298N Mini Right A)
+  { PIN_RR_A, PIN_RR_B, 6,   7,   1,   35,      78 }  // 3: RR (L298N Mini Right B)
 };
 
 struct NvsMotorBlob {
@@ -581,7 +581,7 @@ public:
   }
 
   bool calReady(uint32_t nowMs) const {
-    return _calActive && (_calQuadMask == 0x0FU) && ((nowMs - _calStartMs) >= 2200UL);
+    return _calActive && (_calQuadMask == 0x0FU) && ((nowMs - _calStartMs) >= 8500UL);
   }
 
   void abortCalibration() { _calActive = false; }
@@ -2091,7 +2091,7 @@ void loop() {
       }
     }
   } else if (mode == M_CAL_IMU) {
-    if (imu.calReady(now) || ((now - tState) >= 4000UL)) {
+    if (imu.calReady(now) || ((now - tState) >= 12000UL)) {
       act.brakeStop();
       mode = M_IDLE;
       int16_t ox = 0, oy = 0;

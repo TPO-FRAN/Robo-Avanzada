@@ -43,6 +43,10 @@ class CamaraMovil:
                 raise RuntimeError(f"No se pudo abrir la cámara USB seleccionada: {source!r}")
             self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.ancho)
             self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.alto)
+            try:
+                self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
         else:
             try:
                 from picamera2 import Picamera2

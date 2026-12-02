@@ -319,6 +319,13 @@ class RoverControlClient:
         print("    AUTO <x1> <y1> [x2 y2] [x3 y3] Ej: AUTO 0.4 0.3 0.8 0.6 1.1 0.3 (máx 3 waypoints)")
         print("    META <x1> <y1> [x2 y2] [x3 y3] Ej: META 1.50 0.60 (actualiza meta/ruta en AUTO)")
         print("-" * 74)
+        print("  Sistema de Visión (Cámara móvil del brazo — vision_system):")
+        print("    AJUSTAR                       Centra marcador naranja y verifica estabilidad")
+        print("    CAPTURAR                      Guarda foto y CSV (21 cols) tras [VISION] LISTO")
+        print("    CANCELAR                      Cancela visión y envía paro ALTO al ESP32")
+        print("    VISION_ESTADO                 Consulta estado, figura y error de visión")
+        print("    Flujo: detener rover -> AJUSTAR -> esperar [VISION] LISTO -> CAPTURAR")
+        print("-" * 74)
         print("    AYUDA                         Muestra esta ayuda (alias: HELP, h)")
         print("    SALIR                         Detiene el rover y cierra el cliente (alias: QUIT, q)")
         print("=" * 74)
@@ -400,7 +407,7 @@ class RoverControlClient:
                 self.send_command(clean)
             return True
 
-        if verb in ("ALTO", "STOP", "PARAR", "DETENER"):
+        if verb in ("ALTO", "STOP", "PARAR", "DETENER", "CANCELAR"):
             self._nav_mode = "MANU"
 
         self.send_command(entry)
@@ -416,7 +423,11 @@ class RoverControlClient:
         self.start()
         self._print_help()
         print(f"  Conectado hacia Raspberry Pi -> {self._server_addr[0]}:{self._server_addr[1]}")
-        print("  Modo inicial: MANU (escribe AUTO para navegación autónoma con cámara ArUco)")
+        if self._server_addr[1] == 2223:
+            print("  Modo visión independiente (UDP 2223): usa MANU, BRAZO, AJUSTAR, CAPTURAR, CANCELAR, VISION_ESTADO.")
+        else:
+            print("  Modo inicial: MANU (escribe AUTO para navegación autónoma con cámara ArUco)")
+            print("  Comandos de visión disponibles: AJUSTAR, CAPTURAR, CANCELAR, VISION_ESTADO")
         print("  (Las respuestas de la Raspberry Pi se muestran en la 2da terminal)\n")
 
         try:
