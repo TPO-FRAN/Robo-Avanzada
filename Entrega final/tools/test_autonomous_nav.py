@@ -39,9 +39,13 @@ from control import RoverController  # noqa: E402
 from navigation import (  # noqa: E402
     AStarPlanner,
     AutonomousNavigator,
+    RECOVERY_MAX_PWM_PCT,
+    RECOVERY_TURN_PCT,
     camera_rot_to_cart_deg,
+    goal_inside_zone,
+    recovery_point,
 )
-from server import UDPRoverServer  # noqa: E402
+from server import UDPRoverServer, _decode_camera_pose  # noqa: E402
 from client import RoverControlClient  # noqa: E402
 
 
@@ -138,10 +142,77 @@ class TestCameraAnglesAndSteering(unittest.TestCase):
         self.assertIsInstance(r_near, int)
         self.assertGreater(l_far, l_near)
         self.assertGreater(r_far, r_near)
-        self.assertGreaterEqual(l_near, 10)
-        self.assertLessEqual(l_far, 60)
-        self.assertGreaterEqual(r_near, 10)
-        self.assertLessEqual(r_far, 60)
+        self.assertGreaterEqual(l_near, 50)
+        self.assertLessEqual(l_far, 100)
+        self.assertGreaterEqual(r_near, 50)
+        self.assertLessEqual(r_far, 100)
+
+
+class TestZonePoseAndRecoveryHelpers(unittest.TestCase):
+    """Pruebas unitarias para decodificación de zona, recuperación de borde y CamaraBueno."""
+
+    def test_decode_camera_pose_legacy_and_zone(self):
+        legacy = _decode_camera_pose({"x": 0.4, "y": 0.3, "rotacion": -15.0, "detected": True})
+        self.assertTrue(legacy["detected"])
+        self.assertNotIn("zona_m", legacy)
+
+        with_zone = _decode_camera_pose({
+            "x": 1.05,
+            "y": 0.40,
+            "rotacion": 0.0,
+            "detected": False,
+            "aruco_visible": True,
+            "dentro_zona": False,
+            "zona_m": [0.0, 0.0, 1.0, 0.8],
+        })
+        self.assertFalse(with_zone["detected"])
+        self.assertTrue(with_zone["aruco_visible"])
+        self.assertFalse(with_zone["dentro_zona"])
+        self.assertEqual(with_zone["zona_m"], (0.0, 0.0, 1.0, 0.8))
+
+        invalid = _decode_camera_pose({
+            "x": 0.5, "y": 0.5, "rotacion": 0.0,
+            "detected": True, "dentro_zona": "yes", "zona_m": [0.0, 0.0, 1.0, 0.8],
+        })
+        self.assertFalse(invalid["detected"])
+
+    def test_goal_inside_zone_and_recovery_point(self):
+        zone = (0.0, 0.0, 1.0, 0.8)
+        self.assertTrue(goal_inside_zone(0.5, 0.4, zone))
+        self.assertFalse(goal_inside_zone(1.05, 0.4, zone))
+
+        # Salida <= 10 cm se proyecta 10 cm adentro del borde
+        pt = recovery_point(1.08, 0.4, zone)
+        self.assertIsNotNone(pt)
+        self.assertAlmostEqual(pt[0], 0.90, places=3)
+        self.assertAlmostEqual(pt[1], 0.40, places=3)
+
+        # Salida > 10 cm retorna None
+        self.assertIsNone(recovery_point(1.12, 0.4, zone))
+
+    def test_camara_bueno_preparar_mensaje_with_zone(self):
+        try:
+            import numpy as np
+            import CamaraBueno  # noqa: E402
+        except ImportError:
+            self.skipTest("OpenCV/NumPy no disponible en este entorno")
+        frame = np.zeros((48, 64, 3), dtype=np.uint8)
+        raw = CamaraBueno.preparar_mensaje(frame, {
+            "x": 1.05,
+            "y": 0.40,
+            "rotacion": 0.0,
+            "detected": True,
+            "aruco_visible": True,
+            "dentro_zona": False,
+            "zona_m": [0.0, 0.0, 1.0, 0.8],
+        })
+        self.assertIsNotNone(raw)
+        msg = json.loads(raw.decode("utf-8"))
+        pose = msg["pose"]
+        self.assertFalse(pose["detected"])
+        self.assertTrue(pose["aruco_visible"])
+        self.assertFalse(pose["dentro_zona"])
+        self.assertEqual(pose["zona_m"], [0.0, 0.0, 1.0, 0.8])
 
 
 class RecordingController(RoverController):
@@ -203,11 +274,26 @@ class TestLoopbackAutonomousIntegration(unittest.TestCase):
         return sock
 
     @staticmethod
-    def _send_cam_pose(sock: socket.socket, x: float, y: float, rot: float, detected: bool = True):
-        payload = {
-            "image": "",
-            "pose": {"x": x, "y": y, "rotacion": rot, "detected": detected},
-        }
+    def _send_cam_pose(
+        sock: socket.socket,
+        x: float,
+        y: float,
+        rot: float,
+        detected: bool = True,
+        *,
+        zona_m: list[float] | None = None,
+        dentro_zona: bool | None = None,
+        aruco_visible: bool | None = None,
+    ):
+        pose: dict[str, object] = {"x": x, "y": y, "rotacion": rot, "detected": detected}
+        if zona_m is not None:
+            vis = detected if aruco_visible is None else aruco_visible
+            inside = True if dentro_zona is None else dentro_zona
+            pose["detected"] = bool(vis and inside)
+            pose["aruco_visible"] = bool(vis)
+            pose["dentro_zona"] = bool(inside)
+            pose["zona_m"] = list(zona_m)
+        payload = {"image": "", "pose": pose}
         sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
 
     def test_manual_default_auto_mission_and_preemption(self):
@@ -290,9 +376,111 @@ class TestLoopbackAutonomousIntegration(unittest.TestCase):
         finally:
             cam.close()
 
+    def test_zone_recovery_and_rejection(self):
+        cam = self._connect_cam()
+        zone = [0.0, 0.0, 1.0, 0.8]
+        try:
+            self._send_cam_pose(cam, 0.50, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            time.sleep(0.12)
+
+            # Meta fuera del recuadro es rechazada antes de mover
+            err_reply = self._udp_cmd("AUTO 1.20 0.40", expected_substr="[AUTO ERROR]")
+            self.assertIn("fuera del recuadro", err_reply)
+            self.assertFalse(self.server.navigator.is_running)
+
+            # Iniciar misión válida hacia (0.20, 0.40) desde (0.50, 0.40) y simular salida <= 10 cm (x=1.08)
+            self._udp_cmd("AUTO 0.20 0.40", expected_substr="[AUTO] Ruta A* calculada")
+            self.ctrl.sent_opcodes.clear()
+            self._send_cam_pose(
+                cam, 1.08, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=False, aruco_visible=True
+            )
+            time.sleep(0.25)
+            self.assertTrue(self.server.navigator.is_running)
+            w_ops = [op for op in self.ctrl.sent_opcodes if op.startswith("W ")]
+            self.assertTrue(w_ops)
+            # Durante el regreso lento los PWM deben quedar acotados
+            max_limit = max(RECOVERY_MAX_PWM_PCT, RECOVERY_TURN_PCT)
+            for op in w_ops:
+                _, l_s, r_s = op.split()
+                self.assertLessEqual(max(abs(int(l_s)), abs(int(r_s))), max_limit)
+
+            # Reingresar al recuadro en el punto interior (0.90, 0.40) -> replanifica y llega a (0.20, 0.40)
+            self._send_cam_pose(cam, 0.90, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            time.sleep(0.25)
+            self.assertTrue(self.server.navigator.is_running)
+            self._send_cam_pose(cam, 0.22, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            deadline = time.monotonic() + 2.0
+            while self.server.navigator.is_running and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(self.server.navigator.is_running)
+            self.assertEqual(self.ctrl.sent_opcodes[-1], "X")
+
+            # Salida > 10 cm (x=1.15) detiene el rover inmediatamente
+            self._send_cam_pose(cam, 0.50, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            time.sleep(0.10)
+            self._udp_cmd("AUTO 0.20 0.40", expected_substr="[AUTO] Ruta A* calculada")
+            self.ctrl.sent_opcodes.clear()
+            self._send_cam_pose(
+                cam, 1.15, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=False, aruco_visible=True
+            )
+            deadline = time.monotonic() + 2.0
+            while self.server.navigator.is_running and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(self.server.navigator.is_running)
+            self.assertIn("X", self.ctrl.sent_opcodes)
+        finally:
+            cam.close()
+
+    def test_auto_three_waypoints_mission(self):
+        cam = self._connect_cam()
+        zone = [0.0, 0.0, 1.2, 0.8]
+        try:
+            self._send_cam_pose(cam, 0.15, 0.15, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            time.sleep(0.12)
+
+            # Sintaxis inválida (impar y >3 waypoints) y waypoint fuera de zona
+            bad_odd = self._udp_cmd("AUTO 0.40 0.20 0.70", expected_substr="[ERROR]")
+            self.assertIn("Sintaxis invalida", bad_odd)
+            bad_four = self._udp_cmd("AUTO 0.2 0.2 0.4 0.2 0.6 0.2 0.8 0.2", expected_substr="[ERROR]")
+            self.assertIn("Sintaxis invalida", bad_four)
+            bad_zone = self._udp_cmd("AUTO 0.40 0.20 1.40 0.40 0.90 0.20", expected_substr="[AUTO ERROR]")
+            self.assertIn("waypoint 2", bad_zone)
+
+            # Misión válida de 3 waypoints
+            self.ctrl.sent_opcodes.clear()
+            reply = self._udp_cmd("AUTO 0.40 0.20 0.70 0.40 0.90 0.20", expected_substr="multi-waypoint")
+            self.assertIn("3 metas", reply)
+            self.assertEqual(self.server.navigator.current_target, (0.40, 0.20))
+
+            # Alcanzar WP1 -> cambia al WP2 sin detener la misión
+            self._send_cam_pose(cam, 0.40, 0.20, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            deadline = time.monotonic() + 2.0
+            while self.server.navigator.current_target == (0.40, 0.20) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(self.server.navigator.is_running)
+            self.assertEqual(self.server.navigator.current_target, (0.70, 0.40))
+
+            # Alcanzar WP2 -> cambia al WP3 sin detener la misión
+            self._send_cam_pose(cam, 0.70, 0.40, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            deadline = time.monotonic() + 2.0
+            while self.server.navigator.current_target == (0.70, 0.40) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(self.server.navigator.is_running)
+            self.assertEqual(self.server.navigator.current_target, (0.90, 0.20))
+
+            # Alcanzar WP3 -> termina misión y envía X
+            self._send_cam_pose(cam, 0.91, 0.20, 0.0, detected=True, zona_m=zone, dentro_zona=True)
+            deadline = time.monotonic() + 2.0
+            while self.server.navigator.is_running and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(self.server.navigator.is_running)
+            self.assertEqual(self.ctrl.sent_opcodes[-1], "X")
+        finally:
+            cam.close()
+
 
 class TestClientModeToggle(unittest.TestCase):
-    """Verifica alternancia MANU/AUTO/ALTO en RoverControlClient sin hardware."""
+    """Verifica alternancia MANU/AUTO/ALTO y captura de hasta 3 waypoints en RoverControlClient."""
 
     def test_client_cli_mode_switching(self):
         client = RoverControlClient(server_ip="127.0.0.1", server_port=2222, spawn_monitor=False)
@@ -306,9 +494,24 @@ class TestClientModeToggle(unittest.TestCase):
             self.assertTrue(client._process_cli_entry("AUTO 1.20 0.80"))
             self.assertEqual(client._nav_mode, "AUTO")
 
-            with mock.patch("builtins.input", side_effect=["1.50", "0.60"]):
+            # AUTO interactivo con 1 waypoint (Enter vacío en waypoint 2)
+            with mock.patch("builtins.input", side_effect=["1.50", "0.60", ""]):
                 self.assertTrue(client._process_cli_entry("AUTO"))
             self.assertEqual(sent[-1], "AUTO 1.500 0.600")
+
+            # AUTO interactivo con 3 waypoints
+            with mock.patch("builtins.input", side_effect=["0.30", "0.20", "0.60", "0.50", "0.90", "0.20"]):
+                self.assertTrue(client._process_cli_entry("AUTO"))
+            self.assertEqual(sent[-1], "AUTO 0.300 0.200 0.600 0.500 0.900 0.200")
+
+            # AUTO inline con 3 waypoints
+            self.assertTrue(client._process_cli_entry("AUTO 0.30 0.20 0.60 0.50 0.90 0.20"))
+            self.assertEqual(sent[-1], "AUTO 0.30 0.20 0.60 0.50 0.90 0.20")
+
+            # AUTO interactivo vacío solo activa modo AUTO
+            with mock.patch("builtins.input", side_effect=[""]):
+                self.assertTrue(client._process_cli_entry("AUTO"))
+            self.assertEqual(sent[-1], "AUTO")
 
             self.assertTrue(client._process_cli_entry("MANU"))
             self.assertEqual(client._nav_mode, "MANU")

@@ -10,6 +10,7 @@ Arquitectura y Modos de Navegación:
                                     puerto local efímero sin conflictos y handshake `__MONITOR_READY__`.
 """
 import argparse
+import math
 import os
 import shutil
 import socket
@@ -24,6 +25,7 @@ SERVER_IP    = "172.31.49.30"
 SERVER_PORT  = 2222
 MONITOR_PORT = 0  # 0 = conflict-free OS-assigned ephemeral UDP port
 BUF_SIZE     = 2048
+MAX_AUTO_WAYPOINTS = 3
 
 
 def _disable_windows_udp_connreset(sock: socket.socket):
@@ -263,8 +265,10 @@ class RoverControlClient:
         clean = cmd.strip()
         if not clean:
             return
-        if len(clean) > 63:
-            print("  [ERR] El comando excede el límite de 63 caracteres del buffer UART.")
+        verb = clean.replace(",", " ").split()[0].upper()
+        max_len = 256 if verb in ("AUTO", "META") else 63
+        if len(clean) > max_len:
+            print(f"  [ERR] El comando excede el límite de {max_len} caracteres.")
             return
         try:
             self._net_sock.sendto(clean.encode("utf-8"), self._server_addr)
@@ -311,28 +315,46 @@ class RoverControlClient:
         print("-" * 74)
         print("  Modos de Navegación (Manual por defecto <-> Autónomo A* + ArUco):")
         print("    MANU                          Modo manual por defecto (control con comandos)")
-        print("    AUTO                          Activa modo autónomo y solicita meta X, Y (m)")
-        print("    AUTO <x_m> <y_m>              Ej: AUTO 1.20 0.80 (navega directo a la meta)")
-        print("    META <x_m> <y_m>              Ej: META 1.50 0.60 (actualiza meta en modo AUTO)")
+        print("    AUTO                          Activa modo autónomo y solicita hasta 3 waypoints (m)")
+        print("    AUTO <x1> <y1> [x2 y2] [x3 y3] Ej: AUTO 0.4 0.3 0.8 0.6 1.1 0.3 (máx 3 waypoints)")
+        print("    META <x1> <y1> [x2 y2] [x3 y3] Ej: META 1.50 0.60 (actualiza meta/ruta en AUTO)")
         print("-" * 74)
         print("    AYUDA                         Muestra esta ayuda (alias: HELP, h)")
         print("    SALIR                         Detiene el rover y cierra el cliente (alias: QUIT, q)")
         print("=" * 74)
 
     @staticmethod
-    def _prompt_auto_target() -> tuple[float, float] | None:
-        """Solicita al usuario las coordenadas métricas (X, Y en metros) para navegación AUTO."""
+    def _prompt_auto_targets(
+        max_waypoints: int = MAX_AUTO_WAYPOINTS,
+    ) -> list[tuple[float, float]] | None:
+        """
+        Solicita al usuario entre 1 y `max_waypoints` coordenadas métricas `(X, Y)` en metros.
+        Retorna `[]` si se presiona Enter vacío para solo activar `AUTO`, o `None` si hubo error.
+        """
+        targets: list[tuple[float, float]] = []
         try:
-            raw_x = input("  [AUTO] Objetivo X en metros (Enter para solo activar AUTO): ").strip()
-            if not raw_x:
-                return None
-            raw_y = input("  [AUTO] Objetivo Y en metros: ").strip()
-            if not raw_y:
-                return None
-            return (float(raw_x), float(raw_y))
+            for idx in range(1, max_waypoints + 1):
+                if idx == 1:
+                    prompt_x = "  [AUTO] Waypoint 1 - X en metros (Enter para solo activar AUTO): "
+                else:
+                    prompt_x = f"  [AUTO] Waypoint {idx} - X en metros (Enter para terminar): "
+                raw_x = input(prompt_x).strip()
+                if not raw_x:
+                    break
+                raw_y = input(f"  [AUTO] Waypoint {idx} - Y en metros: ").strip()
+                if not raw_y:
+                    break
+                x_val = float(raw_x)
+                y_val = float(raw_y)
+                if not (math.isfinite(x_val) and math.isfinite(y_val)):
+                    raise ValueError("Coordenada no finita")
+                targets.append((x_val, y_val))
+        except EOFError:
+            return targets
         except ValueError:
-            print("  [ERR] Coordenada inválida. Usa números en metros (ej: 1.20).")
+            print("  [ERR] Coordenada inválida. Usa números finitos en metros (ej: 1.20).")
             return None
+        return targets
 
     def _process_cli_entry(self, entry: str) -> bool:
         """
@@ -366,13 +388,16 @@ class RoverControlClient:
         if verb == "AUTO":
             self._nav_mode = "AUTO"
             if len(tokens) == 1:
-                coords = self._prompt_auto_target()
-                if coords is not None:
-                    self.send_command(f"AUTO {coords[0]:.3f} {coords[1]:.3f}")
+                targets = self._prompt_auto_targets()
+                if targets is None:
+                    return True
+                if targets:
+                    coords_str = " ".join(f"{x:.3f} {y:.3f}" for x, y in targets)
+                    self.send_command(f"AUTO {coords_str}")
                 else:
                     self.send_command("AUTO")
             else:
-                self.send_command(entry)
+                self.send_command(clean)
             return True
 
         if verb in ("ALTO", "STOP", "PARAR", "DETENER"):

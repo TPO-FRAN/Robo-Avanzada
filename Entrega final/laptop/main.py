@@ -306,10 +306,11 @@ class RoverHMI:
         clean = " ".join(command.replace(",", " ").strip().split())
         if not clean:
             return
-        if len(clean) > 63:
-            self._write_log("Comando mayor de 63 caracteres (límite UART).", "err")
-            return
         verb = clean.split()[0].upper()
+        max_len = 256 if verb in ("AUTO", "META") else 63
+        if len(clean) > max_len:
+            self._write_log(f"Comando mayor de {max_len} caracteres.", "err")
+            return
         if verb in ("HELP", "AYUDA", "H", "?"):
             self._help()
             return
@@ -334,11 +335,11 @@ class RoverHMI:
         return "break"
 
     def _help(self):
-        self._write_log("Comandos: MANU | AUTO [X Y] | META X Y | ADELANTE 40 | ATRAS 40 | "
-                        "GIRARD 30 | GIRARI 30 | GIROD 90 | GIROI 90 | BRAZO 90 120 | "
-                        "BRAZOEXT | BRAZOH | ESTADO | ALTO | SALIR", "info")
+        self._write_log("Comandos: MANU | AUTO [X1 Y1 [X2 Y2] [X3 Y3]] | META X1 Y1 [X2 Y2] [X3 Y3] | "
+                        "ADELANTE 40 | ATRAS 40 | GIRARD 30 | GIRARI 30 | GIROD 90 | GIROI 90 | "
+                        "BRAZO 90 120 | BRAZOEXT | BRAZOH | ESTADO | ALTO | SALIR", "info")
         self._write_log("AUTO sin coordenadas solo activa modo AUTO. "
-                        "Para avanzar automáticamente: AUTO 1.2 0.8 o META 1.2 0.8.", "info")
+                        "Para navegar hasta 3 waypoints: AUTO 0.4 0.3 0.8 0.6 1.1 0.3.", "info")
 
     def _render(self, key):
         if key not in self.last_images or key not in self.labels or self.closing:

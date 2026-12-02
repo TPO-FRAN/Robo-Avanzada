@@ -14,6 +14,7 @@ Arquitectura de comunicación y control:
                                    al Cliente 1 vía UDP.
 """
 import json
+import math
 import os
 import queue
 import socket
@@ -28,6 +29,7 @@ UDP_PORT        = 2222
 CAMERA_TCP_PORT = 6000
 BUF_SIZE        = 2048
 CAM_BUF_SIZE    = 65536
+MAX_AUTO_WAYPOINTS = 3
 
 # Comandos de tracción manual bloqueados mientras el modo AUTO está activo
 _MANUAL_DRIVE_VERBS = frozenset({
@@ -36,6 +38,35 @@ _MANUAL_DRIVE_VERBS = frozenset({
     "GIRARD", "GIRARI", "TURN-RIGHT", "TURN-LEFT", "RIGHT", "LEFT", "TURN", "GIRAR",
     "GIROD", "GIROI",
 })
+
+
+def _decode_camera_pose(pose_in: dict) -> dict:
+    """Lee la pose antigua o una pose acompañada de los límites del encuadre."""
+    stopped = {"x": 0.0, "y": 0.0, "rotacion": 0.0, "detected": False}
+    try:
+        x, y, yaw = (float(pose_in[key]) for key in ("x", "y", "rotacion"))
+        if not all(map(math.isfinite, (x, y, yaw))):
+            return stopped
+        pose = {"x": x, "y": y, "rotacion": yaw, "detected": pose_in.get("detected") is True}
+        if "zona_m" not in pose_in:
+            return pose
+
+        raw_zone = pose_in["zona_m"]
+        if not isinstance(raw_zone, (list, tuple)) or len(raw_zone) != 4:
+            return stopped
+        x_min, y_min, x_max, y_max = map(float, raw_zone)
+        zone = (x_min, y_min, x_max, y_max)
+        if not all(map(math.isfinite, zone)) or x_min >= x_max or y_min >= y_max:
+            return stopped
+        inside = pose_in.get("dentro_zona")
+        if not isinstance(inside, bool):
+            return stopped
+        pose["aruco_visible"] = pose_in.get("aruco_visible") is True
+        pose["dentro_zona"] = inside
+        pose["zona_m"] = zone
+        return pose
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return stopped
 
 
 def _disable_windows_udp_connreset(sock: socket.socket):
@@ -212,17 +243,14 @@ class UDPRoverServer:
                             payload = json.loads(clean_line)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(payload, dict):
+                            continue
 
                         pose_in = payload.get("pose")
                         img_in = payload.get("image")
                         if isinstance(pose_in, dict):
                             with self._cam_lock:
-                                self._latest_pose = {
-                                    "x": float(pose_in.get("x", 0.0)),
-                                    "y": float(pose_in.get("y", 0.0)),
-                                    "rotacion": float(pose_in.get("rotacion", 0.0)),
-                                    "detected": bool(pose_in.get("detected", False)),
-                                }
+                                self._latest_pose = _decode_camera_pose(pose_in)
                                 if isinstance(img_in, str):
                                     self._latest_image_b64 = img_in
                                 self._last_pose_ts = time.monotonic()
@@ -265,16 +293,31 @@ class UDPRoverServer:
     @staticmethod
     def _parse_xy_args(args: list[str]) -> tuple[float, float] | None:
         """Extrae coordenadas métricas `(x, y)` desde argumentos de comando."""
-        if len(args) != 2:
+        pts = UDPRoverServer._parse_waypoints_args(args, max_points=1)
+        return pts[0] if pts is not None else None
+
+    @staticmethod
+    def _parse_waypoints_args(
+        args: list[str],
+        max_points: int = MAX_AUTO_WAYPOINTS,
+    ) -> list[tuple[float, float]] | None:
+        """Extrae de 1 a `max_points` pares de coordenadas `(x, y)` en metros."""
+        if not args or len(args) % 2 != 0 or len(args) > max_points * 2:
             return None
+        waypoints: list[tuple[float, float]] = []
         try:
-            return (float(args[0]), float(args[1]))
+            for i in range(0, len(args), 2):
+                x, y = float(args[i]), float(args[i + 1])
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    return None
+                waypoints.append((x, y))
+            return waypoints
         except ValueError:
             return None
 
     def _handle_navigation_mode_command(self, cmd: str) -> str | None:
         """
-        Procesa comandos de modo (`MANU`, `AUTO [x y]`, `META <x> <y>`) y valida
+        Procesa comandos de modo (`MANU`, `AUTO [x1 y1 ...]`, `META <x1> <y1> [...]`) y valida
         bloqueos de tracción manual cuando el modo `AUTO` está activo.
         Retorna el texto de respuesta si el comando fue gestionado, o `None` para flujo normal.
         """
@@ -301,27 +344,31 @@ class UDPRoverServer:
                 with self._mode_lock:
                     self._nav_mode = "AUTO"
                 pose = self.get_camera_pose()
+                visible = pose.get("aruco_visible", pose["detected"])
                 cam_info = (
-                    f"Cámara conectada (ArUco={'DETECTADO' if pose['detected'] else 'buscando'})."
+                    f"Cámara conectada (ArUco={'DETECTADO' if visible else 'buscando'})."
                     if pose["connected"]
                     else f"Esperando CamaraBueno.py en TCP:{self.camera_port}."
                 )
-                return f"Modo AUTO activado. {cam_info} Envía META <x> <y> o AUTO <x> <y> (en metros)."
+                return (
+                    f"Modo AUTO activado. {cam_info} "
+                    f"Envía META <x1> <y1> [x2 y2] [x3 y3] o AUTO <x1> <y1> [x2 y2] [x3 y3] (en metros, máx {MAX_AUTO_WAYPOINTS} waypoints)."
+                )
 
-            coords = self._parse_xy_args(args)
-            if coords is None:
-                return "[ERROR] Sintaxis invalida. Usa: AUTO o AUTO <x_m> <y_m>"
+            waypoints = self._parse_waypoints_args(args)
+            if waypoints is None:
+                return f"[ERROR] Sintaxis invalida. Usa: AUTO o AUTO <x1> <y1> [x2 y2] [x3 y3] (max {MAX_AUTO_WAYPOINTS} waypoints)"
             with self._mode_lock:
                 self._nav_mode = "AUTO"
-            return self.navigator.start_mission(coords[0], coords[1])
+            return self.navigator.start_mission_waypoints(waypoints)
 
         if verb == "META":
-            coords = self._parse_xy_args(args)
-            if coords is None:
-                return "[ERROR] Sintaxis invalida. Usa: META <x_m> <y_m>"
+            waypoints = self._parse_waypoints_args(args)
+            if waypoints is None:
+                return f"[ERROR] Sintaxis invalida. Usa: META <x1> <y1> [x2 y2] [x3 y3] (max {MAX_AUTO_WAYPOINTS} waypoints)"
             if self.nav_mode != "AUTO":
                 return "[AVISO] Debes activar primero el modo AUTO (usa: AUTO o AUTO <x> <y>)."
-            return self.navigator.start_mission(coords[0], coords[1])
+            return self.navigator.start_mission_waypoints(waypoints)
 
         if self.controller.is_emergency_stop(cmd):
             self.navigator.cancel(stop_rover=False)
