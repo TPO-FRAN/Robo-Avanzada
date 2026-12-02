@@ -38,12 +38,6 @@ DEFAULT_OBSTACLES: list[tuple[int, int]] = []
 ARUCO_YAW_OFFSET_DEG = 0.0     # Ajuste de montaje del marcador ArUco respecto al frente del rover
 GOAL_TOLERANCE_M      = 0.05    # Radio de llegada a la meta (5 cm)
 GOAL_SLOWDOWN_M       = 0.35    # Distancia a partir de la cual se reduce el avance
-RECOVERY_MARGIN_M     = 0.10    # Distancia al borde del punto de regreso
-RECOVERY_MAX_EXIT_M   = 0.10    # Salida máxima que se corrige con la cámara
-RECOVERY_TOLERANCE_M  = 0.03
-RECOVERY_MAX_PWM_PCT  = 55
-RECOVERY_TURN_PCT     = 60      # Conserva el mínimo de giro en sitio del navegador
-RECOVERY_TIMEOUT_S    = 8.0
 MAX_MISSION_WAYPOINTS = 3
 WAYPOINT_TOLERANCE_M  = 0.15    # Radio para avanzar al siguiente waypoint intermedio
 POSE_TIMEOUT_S        = 0.50    # Tiempo máximo sin detección válida antes de frenar
@@ -59,27 +53,6 @@ def clamp(value: float, low: float, high: float) -> float:
 def normalize_angle_deg(angle_deg: float) -> float:
     """Normaliza un ángulo en grados al rango [-180.0, 180.0)."""
     return ((angle_deg + 180.0) % 360.0) - 180.0
-
-
-def goal_inside_zone(x_m: float, y_m: float, zone: tuple[float, float, float, float]) -> bool:
-    """Verifica si el punto `(x_m, y_m)` se encuentra dentro del rectángulo `zone`."""
-    x_min, y_min, x_max, y_max = zone
-    return x_min <= x_m <= x_max and y_min <= y_m <= y_max
-
-
-def recovery_point(x_m: float, y_m: float, zone: tuple[float, float, float, float]) -> tuple[float, float] | None:
-    """Proyecta la pose a una posición interior, si salió solo un poco."""
-    x_min, y_min, x_max, y_max = zone
-    outside_x = x_m - clamp(x_m, x_min, x_max)
-    outside_y = y_m - clamp(y_m, y_min, y_max)
-    if math.hypot(outside_x, outside_y) > RECOVERY_MAX_EXIT_M + 1e-9:
-        return None
-    inset_x = min(RECOVERY_MARGIN_M, (x_max - x_min) / 2)
-    inset_y = min(RECOVERY_MARGIN_M, (y_max - y_min) / 2)
-    return (
-        clamp(x_m, x_min + inset_x, x_max - inset_x),
-        clamp(y_m, y_min + inset_y, y_max - inset_y),
-    )
 
 
 def camera_rot_to_cart_deg(
@@ -106,6 +79,7 @@ class AStarPlanner:
         cell_size_m: float = DEFAULT_CELL_SIZE_M,
         obstacles: list[tuple[int, int]] | set[tuple[int, int]] | None = None,
         use_diagonals: bool = True,
+        turn_penalty: float = 0.15,
     ):
         """Inicializa dimensiones métricas, matriz de obstáculos y parámetros de movimiento."""
         if width_m <= 0 or height_m <= 0 or cell_size_m <= 0:
@@ -115,6 +89,7 @@ class AStarPlanner:
         self.height_m = float(height_m)
         self.cell_size_m = float(cell_size_m)
         self.use_diagonals = bool(use_diagonals)
+        self.turn_penalty = max(0.0, float(turn_penalty))
 
         self.num_cols = max(1, int(math.ceil(self.width_m / self.cell_size_m)))
         self.num_rows = max(1, int(math.ceil(self.height_m / self.cell_size_m)))
@@ -243,10 +218,22 @@ class AStarPlanner:
                 }
 
             cur_g = g_score[current]
+            parent = parents.get(current)
+            prev_dir = (
+                (current[0] - parent[0], current[1] - parent[1])
+                if parent is not None
+                else None
+            )
             for neighbor, step_cost in self._neighbors(*current):
                 if neighbor in closed:
                     continue
-                tentative_g = cur_g + step_cost
+                step_dir = (neighbor[0] - current[0], neighbor[1] - current[1])
+                turn_cost = (
+                    self.turn_penalty
+                    if prev_dir is not None and step_dir != prev_dir
+                    else 0.0
+                )
+                tentative_g = cur_g + step_cost + turn_cost
                 if neighbor not in g_score or tentative_g < g_score[neighbor]:
                     g_score[neighbor] = tentative_g
                     parents[neighbor] = current
@@ -278,6 +265,37 @@ class AStarPlanner:
         simplified.append(path[-1])
         return simplified
 
+    def _has_line_of_sight(self, a: tuple[int, int], b: tuple[int, int]) -> bool:
+        """Verifica si la línea recta en celdas entre `a` y `b` está libre de obstáculos."""
+        r0, c0 = a
+        r1, c1 = b
+        dr = r1 - r0
+        dc = c1 - c0
+        steps = max(1, max(abs(dr), abs(dc)) * 4)
+        for i in range(steps + 1):
+            t = i / steps
+            r = int(round(r0 + dr * t))
+            c = int(round(c0 + dc * t))
+            if not self.is_valid_cell(r, c):
+                return False
+        return True
+
+    def smooth_cell_path(self, path: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Aplica string-pulling con línea de vista para eliminar giros innecesarios."""
+        if len(path) <= 2:
+            return list(path)
+        smoothed = [path[0]]
+        anchor_idx = 0
+        while anchor_idx < len(path) - 1:
+            next_idx = len(path) - 1
+            while next_idx > anchor_idx + 1:
+                if self._has_line_of_sight(path[anchor_idx], path[next_idx]):
+                    break
+                next_idx -= 1
+            smoothed.append(path[next_idx])
+            anchor_idx = next_idx
+        return smoothed
+
     def plan_meters(
         self,
         start_x: float,
@@ -296,7 +314,7 @@ class AStarPlanner:
             res["waypoints"] = []
             return res
 
-        simplified_cells = self.simplify_cell_path(res["path"])
+        simplified_cells = self.smooth_cell_path(self.simplify_cell_path(res["path"]))
         waypoints = [self.cell_to_meters(r, c) for r, c in simplified_cells]
 
         # Evitar retroceso al centro de la celda inicial si hay más waypoints adelante
@@ -396,7 +414,7 @@ class AutonomousNavigator:
     def start_mission_waypoints(self, goals: list[tuple[float, float]]) -> str:
         """
         Inicia (o reemplaza) una misión autónoma secuencial de 1 a `MAX_MISSION_WAYPOINTS` metas.
-        Verifica la pose actual, límites del recuadro y rutas A* antes de arrancar el hilo de control.
+        Verifica la pose actual y rutas A* antes de arrancar el hilo de control.
         """
         self.cancel()
 
@@ -413,23 +431,10 @@ class AutonomousNavigator:
         pose = self.pose_provider()
         if not pose.get("connected", False):
             return "[AUTO] Esperando conexión de cámara aérea (CamaraBueno.py en TCP:6000) antes de mover."
-        if not pose.get("aruco_visible", pose.get("detected", False)) or pose.get("age_s", 999.0) > self.pose_timeout_s:
+        if not pose.get("detected", False) or pose.get("age_s", 999.0) > self.pose_timeout_s:
             return "[AUTO] Marcador ArUco ID 42 no detectado aún; esperando señal válida para planificar A*."
 
-        zone = pose.get("zona_m")
-        if zone is not None:
-            for idx, (gx, gy) in enumerate(clean_goals, start=1):
-                if not goal_inside_zone(gx, gy, zone):
-                    if len(clean_goals) == 1:
-                        return "[AUTO ERROR] La meta está fuera del recuadro amarillo."
-                    return f"[AUTO ERROR] El waypoint {idx} ({gx:.2f}, {gy:.2f}) está fuera del recuadro amarillo."
-
         start = (pose["x"], pose["y"])
-        if zone is not None and not pose["dentro_zona"]:
-            start = recovery_point(*start, zone)
-            if start is None:
-                return "[AUTO ERROR] El rover está demasiado lejos del recuadro para regresar automáticamente."
-
         first_waypoints: list[tuple[float, float]] = []
         total_nodes = 0
         leg_start = start
@@ -510,7 +515,7 @@ class AutonomousNavigator:
 
         # Error angular grande: giro diferencial en sitio antes de avanzar
         if abs(err_deg) > 25.0:
-            turn_spd = int(round(clamp(1.0 * abs(err_deg), 60.0, 75.0)))
+            turn_spd = int(round(clamp(1.0 * abs(err_deg), 30.0, 55.0)))
             if err_deg > 0.0:
                 # Objetivo a la izquierda (CCW): rueda izq atrás, der adelante
                 return (-turn_spd, turn_spd)
@@ -538,22 +543,15 @@ class AutonomousNavigator:
         last_cmd_ts = 0.0
         lost_notified = False
         stopped_for_loss = False
-        recovery_target = None
-        recovery_zone = None
-        recovery_deadline = 0.0
 
         try:
             while not self._cancel_event.is_set():
                 loop_start = time.monotonic()
-                if recovery_target is not None and loop_start >= recovery_deadline:
-                    self.controller.emergency_stop()
-                    self._notify("Regreso al recuadro agotó su tiempo. Se requiere una nueva meta.")
-                    break
                 pose = self.pose_provider()
 
                 pose_valid = (
                     pose.get("connected", False)
-                    and pose.get("aruco_visible", pose.get("detected", False))
+                    and pose.get("detected", False)
                     and pose.get("age_s", 999.0) <= self.pose_timeout_s
                 )
                 if not pose_valid:
@@ -587,41 +585,28 @@ class AutonomousNavigator:
                 x_m = float(pose["x"])
                 y_m = float(pose["y"])
                 rot_deg = float(pose["rotacion"])
-                zone = pose.get("zona_m")
-                inside = pose.get("dentro_zona", True)
 
-                if recovery_target is not None and zone != recovery_zone:
-                    self.controller.emergency_stop()
-                    self._notify("Cambiaron los límites del recuadro durante el regreso.")
-                    break
-
-                if zone is not None and not inside:
-                    candidate = recovery_point(x_m, y_m, zone)
-                    if candidate is None:
+                if need_replan:
+                    replan = self.planner.plan_meters(x_m, y_m, target_x, target_y)
+                    if not replan["success"] or not replan["waypoints"]:
                         self.controller.emergency_stop()
-                        self._notify("El rover salió demasiado lejos para regresar automáticamente.")
+                        self._notify(f"Replanificación A* fallida: {replan.get('reason', 'sin ruta')}. Rover detenido.")
                         break
-                    if recovery_target is None:
-                        recovery_target = candidate
-                        recovery_zone = zone
-                        recovery_deadline = loop_start + RECOVERY_TIMEOUT_S
-                        self._notify("Fuera del recuadro. Regresando despacio.")
+                    waypoints = replan["waypoints"]
+                    wp_idx = 0
+                    self._notify(f"Ruta A* replanificada tras evasión ({len(waypoints)} waypoint(s)).")
 
-                if recovery_target is not None:
-                    wx, wy = recovery_target
-                    dist_goal = math.hypot(wx - x_m, wy - y_m)
-                    if inside and dist_goal <= RECOVERY_TOLERANCE_M:
-                        recovery_target = None
-                        need_replan = True
-                        self._notify("Rover dentro del recuadro. Recalculando la ruta.")
-
-                if recovery_target is None:
-                    if zone is not None and not goal_inside_zone(target_x, target_y, zone):
-                        self.controller.emergency_stop()
-                        self._notify("La meta está fuera del recuadro. Esperando una nueva meta.")
-                        break
-
-                    if need_replan:
+                dist_goal = math.hypot(target_x - x_m, target_y - y_m)
+                if dist_goal <= self.goal_tolerance_m:
+                    if goal_idx < len(goals) - 1:
+                        self._notify(
+                            f"Waypoint {goal_idx + 1}/{len(goals)} alcanzado (r <= {self.goal_tolerance_m:.2f}m): "
+                            f"X={x_m:.2f}m, Y={y_m:.2f}m. Avanzando al siguiente..."
+                        )
+                        goal_idx += 1
+                        target_x, target_y = goals[goal_idx]
+                        with self._lock:
+                            self._target = (target_x, target_y)
                         replan = self.planner.plan_meters(x_m, y_m, target_x, target_y)
                         if not replan["success"] or not replan["waypoints"]:
                             self.controller.emergency_stop()
@@ -629,70 +614,35 @@ class AutonomousNavigator:
                             break
                         waypoints = replan["waypoints"]
                         wp_idx = 0
-                        self._notify(f"Ruta A* replanificada ({len(waypoints)} waypoint(s)).")
+                        last_cmd = None
+                        dist_goal = math.hypot(target_x - x_m, target_y - y_m)
+                        self._notify(
+                            f"Tramo {goal_idx + 1}/{len(goals)} planificado ({len(waypoints)} waypoint(s)) "
+                            f"-> X={target_x:.2f}m, Y={target_y:.2f}m."
+                        )
+                    else:
+                        self.controller.emergency_stop()
+                        self._notify(
+                            f"Meta alcanzada (r <= {self.goal_tolerance_m:.2f}m): "
+                            f"X={x_m:.2f}m, Y={y_m:.2f}m (dist={dist_goal:.2f}m)."
+                        )
+                        break
 
-                    dist_goal = math.hypot(target_x - x_m, target_y - y_m)
-                    if dist_goal <= self.goal_tolerance_m:
-                        if goal_idx < len(goals) - 1:
-                            self._notify(
-                                f"Waypoint {goal_idx + 1}/{len(goals)} alcanzado (r <= {self.goal_tolerance_m:.2f}m): "
-                                f"X={x_m:.2f}m, Y={y_m:.2f}m. Avanzando al siguiente..."
-                            )
-                            goal_idx += 1
-                            target_x, target_y = goals[goal_idx]
-                            with self._lock:
-                                self._target = (target_x, target_y)
-                            if zone is not None and not goal_inside_zone(target_x, target_y, zone):
-                                self.controller.emergency_stop()
-                                self._notify("El siguiente waypoint está fuera del recuadro. Esperando una nueva meta.")
-                                break
-                            replan = self.planner.plan_meters(x_m, y_m, target_x, target_y)
-                            if not replan["success"] or not replan["waypoints"]:
-                                self.controller.emergency_stop()
-                                self._notify(f"Replanificación A* fallida: {replan.get('reason', 'sin ruta')}. Rover detenido.")
-                                break
-                            waypoints = replan["waypoints"]
-                            wp_idx = 0
-                            last_cmd = None
-                            dist_goal = math.hypot(target_x - x_m, target_y - y_m)
-                            self._notify(
-                                f"Tramo {goal_idx + 1}/{len(goals)} planificado ({len(waypoints)} waypoint(s)) "
-                                f"-> X={target_x:.2f}m, Y={target_y:.2f}m."
-                            )
-                        else:
-                            self.controller.emergency_stop()
-                            self._notify(
-                                f"Meta alcanzada (r <= {self.goal_tolerance_m:.2f}m): "
-                                f"X={x_m:.2f}m, Y={y_m:.2f}m (dist={dist_goal:.2f}m)."
-                            )
-                            break
-
-                    # Avanzar los puntos intermedios al entrar en su radio de paso.
-                    while wp_idx < len(waypoints) - 1:
-                        wx, wy = waypoints[wp_idx]
-                        if math.hypot(wx - x_m, wy - y_m) > self.waypoint_tolerance_m:
-                            break
-                        wp_idx += 1
+                # Avanzar los puntos intermedios al entrar en su radio de paso.
+                while wp_idx < len(waypoints) - 1:
                     wx, wy = waypoints[wp_idx]
+                    if math.hypot(wx - x_m, wy - y_m) > self.waypoint_tolerance_m:
+                        break
+                    wp_idx += 1
+                wx, wy = waypoints[wp_idx]
 
                 left_pct, right_pct = self.compute_wheel_speeds(
                     x_m, y_m, rot_deg, wx, wy, dist_goal
                 )
-                if recovery_target is not None:
-                    limit = RECOVERY_TURN_PCT if left_pct * right_pct < 0 else RECOVERY_MAX_PWM_PCT
-                    factor = min(1.0, limit / max(1, abs(left_pct), abs(right_pct)))
-                    left_pct, right_pct = round(left_pct * factor), round(right_pct * factor)
 
                 now = time.monotonic()
                 if (left_pct, right_pct) != last_cmd or (now - last_cmd_ts) >= 0.30:
-                    reply = self.controller.set_wheel_speeds(left_pct, right_pct)
-                    if recovery_target is not None and isinstance(reply, str):
-                        if reply.startswith("[ERROR]"):
-                            self.controller.emergency_stop()
-                            self._notify(f"Regreso interrumpido por un error en el ESP32: {reply}")
-                            break
-                        if reply.startswith("[ACK] BLK|"):
-                            self.on_hardware_event("OBS", [])
+                    self.controller.set_wheel_speeds(left_pct, right_pct)
                     last_cmd = (left_pct, right_pct)
                     last_cmd_ts = now
 

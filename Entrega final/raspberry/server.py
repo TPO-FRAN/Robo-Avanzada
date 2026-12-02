@@ -40,35 +40,6 @@ _MANUAL_DRIVE_VERBS = frozenset({
 })
 
 
-def _decode_camera_pose(pose_in: dict) -> dict:
-    """Lee la pose antigua o una pose acompañada de los límites del encuadre."""
-    stopped = {"x": 0.0, "y": 0.0, "rotacion": 0.0, "detected": False}
-    try:
-        x, y, yaw = (float(pose_in[key]) for key in ("x", "y", "rotacion"))
-        if not all(map(math.isfinite, (x, y, yaw))):
-            return stopped
-        pose = {"x": x, "y": y, "rotacion": yaw, "detected": pose_in.get("detected") is True}
-        if "zona_m" not in pose_in:
-            return pose
-
-        raw_zone = pose_in["zona_m"]
-        if not isinstance(raw_zone, (list, tuple)) or len(raw_zone) != 4:
-            return stopped
-        x_min, y_min, x_max, y_max = map(float, raw_zone)
-        zone = (x_min, y_min, x_max, y_max)
-        if not all(map(math.isfinite, zone)) or x_min >= x_max or y_min >= y_max:
-            return stopped
-        inside = pose_in.get("dentro_zona")
-        if not isinstance(inside, bool):
-            return stopped
-        pose["aruco_visible"] = pose_in.get("aruco_visible") is True
-        pose["dentro_zona"] = inside
-        pose["zona_m"] = zone
-        return pose
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return stopped
-
-
 def _disable_windows_udp_connreset(sock: socket.socket):
     """Prevents Windows Winsock ICMP Port-Unreachable (WinError 10054) from dropping UDP reads."""
     if os.name == "nt" and hasattr(socket, "SIO_UDP_CONNRESET"):
@@ -250,7 +221,12 @@ class UDPRoverServer:
                         img_in = payload.get("image")
                         if isinstance(pose_in, dict):
                             with self._cam_lock:
-                                self._latest_pose = _decode_camera_pose(pose_in)
+                                self._latest_pose = {
+                                    "x": float(pose_in.get("x", 0.0)),
+                                    "y": float(pose_in.get("y", 0.0)),
+                                    "rotacion": float(pose_in.get("rotacion", 0.0)),
+                                    "detected": bool(pose_in.get("detected", False)),
+                                }
                                 if isinstance(img_in, str):
                                     self._latest_image_b64 = img_in
                                 self._last_pose_ts = time.monotonic()
@@ -344,9 +320,8 @@ class UDPRoverServer:
                 with self._mode_lock:
                     self._nav_mode = "AUTO"
                 pose = self.get_camera_pose()
-                visible = pose.get("aruco_visible", pose["detected"])
                 cam_info = (
-                    f"Cámara conectada (ArUco={'DETECTADO' if visible else 'buscando'})."
+                    f"Cámara conectada (ArUco={'DETECTADO' if pose['detected'] else 'buscando'})."
                     if pose["connected"]
                     else f"Esperando CamaraBueno.py en TCP:{self.camera_port}."
                 )

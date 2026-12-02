@@ -67,7 +67,6 @@ def detectar_pose(frame, detector):
     pose_data = {
         "x": 0.0, "y": 0.0, "rotacion": 0.0,
         "detected": False, "dentro_zona": False,
-        "aruco_visible": False,
     }
     if resolucion_con_escala:
         # Cada eje convierte el mismo margen físico a su propio número de píxeles.
@@ -76,11 +75,6 @@ def detectar_pose(frame, detector):
         arriba = round(MARGEN_ENCUADRE_M / escala_y)
         abajo = round(h - MARGEN_ENCUADRE_M / escala_y)
         cv2.rectangle(frame, (izquierda, arriba), (derecha, abajo), (0, 215, 255), 2)
-        x_min = round(izquierda * escala_x - ORIGEN_X_M, 3) + 0.0
-        x_max = round(derecha * escala_x - ORIGEN_X_M, 3) + 0.0
-        y_min = round((h - abajo) * escala_y - ORIGEN_Y_M, 3) + 0.0
-        y_max = round((h - arriba) * escala_y - ORIGEN_Y_M, 3) + 0.0
-        pose_data["zona_m"] = [x_min, y_min, x_max, y_max]
 
     if ids is not None and ids.size > 0 and len(corners) > 0:
         aruco.drawDetectedMarkers(frame, corners, ids)
@@ -93,18 +87,15 @@ def detectar_pose(frame, detector):
             y_m = (h - cy) * escala_y - ORIGEN_Y_M
             dx, dy = pts[1] - pts[0]
             angulo_deg = float(np.degrees(np.arctan2(dy, dx)))
-            x_r = round(x_m, 3) + 0.0
-            y_r = round(y_m, 3) + 0.0
-            dentro = x_min <= x_r <= x_max and y_min <= y_r <= y_max
 
             pose_data = {
-                "x": x_r,
-                "y": y_r,
+                "x": round(x_m, 3) + 0.0,
+                "y": round(y_m, 3) + 0.0,
                 "rotacion": round(angulo_deg, 1),
                 "detected": True,
-                "aruco_visible": True,
-                "dentro_zona": dentro,
-                "zona_m": [x_min, y_min, x_max, y_max],
+                "dentro_zona": (
+                    izquierda <= round(cx) <= derecha and arriba <= round(cy) <= abajo
+                ),
             }
 
     if resolucion_con_escala:
@@ -120,19 +111,9 @@ def preparar_mensaje(frame, pose_data):
     if not ok:
         return None
 
-    pose_control = {
-        "x": float(pose_data.get("x", 0.0)),
-        "y": float(pose_data.get("y", 0.0)),
-        "rotacion": float(pose_data.get("rotacion", 0.0)),
-        "detected": False,
-    }
-    if "zona_m" in pose_data:
-        aruco_visible = bool(pose_data.get("aruco_visible", pose_data.get("detected", False)))
-        dentro_zona = bool(pose_data.get("dentro_zona", False))
-        pose_control["detected"] = aruco_visible and dentro_zona
-        pose_control["aruco_visible"] = aruco_visible
-        pose_control["dentro_zona"] = dentro_zona
-        pose_control["zona_m"] = list(pose_data["zona_m"])
+    pose_control = pose_data.copy()
+    dentro_zona = pose_control.pop("dentro_zona", False)
+    pose_control["detected"] = pose_control["detected"] and dentro_zona
     payload = {
         "image": base64.b64encode(buffer_img).decode("ascii"),
         "pose": pose_control,
