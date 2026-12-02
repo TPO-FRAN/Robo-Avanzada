@@ -19,6 +19,9 @@ class RoverTelemetry:
     us1_cm: float
     us2_cm: float
     mode: int
+    # El firmware final solo publica STATUS de 9 campos. No inventar sensores.
+    temperature_c: float | None = None
+    ldr_pct: float | None = None
 
 class HardwareAdapter:
     def __init__(self, controller):

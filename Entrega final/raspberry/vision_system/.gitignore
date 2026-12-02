@@ -9,3 +9,4 @@ dataset/*.csv
 models/*.joblib
 pruebas_camara/
 pruebas_vision/
+dataset/origen_sintetico.json

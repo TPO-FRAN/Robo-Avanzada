@@ -1,34 +1,119 @@
-Se documenta la integracion del sistema de vision independiente desarrollado para Robo-Avanzada, destinado al reconocimiento de marcadores geometricos de color naranja fluorescente mediante la camara movil del brazo.
+# Sistema de visión manual del Rover — UDEM Rover Challenge
 
-**Funcionalidades implementadas:**
-- Segmentacion HSV para identificar marcadores naranjas.
-- Deteccion de contornos y calculo de centroide y area.
-- Extraccion de los siete momentos de Hu.
-- Clasificacion mediante un perceptron de ocho entradas (7 Hu + area).
-- Ajuste visual de dos servomotores para centrar el marcador.
-- Captura de fotografias y registro CSV con clasificacion, caracteristicas geometricas, orientacion del GY-511 y lecturas de dos ultrasonicos.
-- Herramientas de recoleccion de dataset, entrenamiento, calibracion y pruebas.
-- Preparacion de una MLP para una etapa futura.
+Este módulo **no es el programa de navegación autónoma**. El rover se conduce manualmente desde la laptop hasta el marcador. Solo la **cámara móvil del brazo** detecta, clasifica y permite centrar un marcador naranja fluorescente para la fotografía y el CSV.
 
-**Requisitos para utilizar el sistema:**
+## Arquitectura y límites
 
-1. Contar con Raspberry Pi, ESP32, camara movil, brazo de dos servos y sensores conectados.
-2. Instalar las dependencias indicadas en vision_system/requirements_vision.txt.
-3. Identificar la camara movil con `python -m vision_system.test_camera --list`.
-4. Configurar esa camara en vision_system/config.json, sin modificar la camara fija de navegacion.
-5. Ajustar los parametros HSV a las condiciones reales de iluminacion.
-6. Recolectar fotografias etiquetadas de cada figura en diferentes sesiones.
-7. Generar el dataset y entrenar el perceptron mediante los scripts de training/.
-8. Calibrar la relacion entre movimiento de los servos y desplazamiento del centroide antes de habilitar AJUSTAR automatico.
-9. Detener el programa de navegacion autonoma antes de iniciar el modo vision.
-10. Iniciar el servidor desde Entrega final/raspberry con `python -m vision_system.run_vision --port 2223`.
-11. Conectar el cliente original desde la laptop utilizando la IP de la Raspberry y el puerto 2223.
-12. Utilizar AJUSTAR para centrar el marcador, esperar LISTO y ejecutar CAPTURAR para guardar la imagen y sus datos.
+- **Conducción del rover:** manual.
+- **Cámara fija y navegación autónoma:** completamente intactas.
+- **Cámara móvil:** segmentación HSV, contorno, centroide y área.
+- **Clasificador:** perceptrón con exactamente **8 entradas: 7 momentos de Hu + área (px²)**.
+- **Brazo:** dos servos controlados por Jacobiano visual 2×2. **Deshabilitado hasta su calibración física**, por seguridad.
+- **MLP de pose:** estructura disponible para desarrollo posterior, no activada automáticamente.
+- **Sensores durante CAPTURAR:** IMU GY-511 y dos ultrasonidos, obtenidos por la UART actual del ESP32.
+- **Temperatura (KY-013) y luminosidad LDR:** columnas creadas, **sin lecturas reales en el firmware final actual**; se guardan vacías en lugar de inventar números.
+- **Transporte:** UDP 2223 para este servidor independiente, UART 115200 existente; **no ejecutar a la vez con `raspberry/main.py`** (compartirían el mismo puerto serial).
 
-**Compatibilidad y seguridad:**
+## Estructura relevante
 
-El sistema de vision funciona independientemente mediante UDP 2223. No se modifican main.py, server.py, control.py, laptop/client.py ni el firmware del ESP32. La camara fija de navegacion autonoma permanece intacta.
+```text
+Entrega final/
+├── laptop/client.py                      (existente, sin cambios)
+├── esp32/rover_firmware/                 (intacto)
+└── raspberry/
+    ├── main.py, server.py, control.py    (intactos)
+    └── vision_system/
+        ├── config.json
+        ├── run_vision.py
+        ├── camera_mobile.py, segmentation.py, features.py, tracking.py
+        ├── classifier.py, servo_adjust.py, manager.py, hardware_adapter.py
+        ├── capture.py, csv_logger.py, pose_mlp.py
+        ├── training/
+        │   ├── augment_dataset.py
+        │   ├── collect_dataset.py
+        │   ├── train_perceptron.py
+        │   ├── registro_calibracion.py, calibrate_jacobian.py, train_pose_mlp.py
+        ├── dataset/fuentes/             (4 imágenes originales)
+        ├── dataset/originales/          (se genera; excluido de Git)
+        ├── dataset/etiquetas.csv        (se genera; excluido de Git)
+        ├── models/perceptron.joblib     (se genera; excluido de Git)
+        ├── capturas/                    (se genera; excluido de Git)
+        └── resultados.csv              (se genera; excluido de Git)
+```
 
-Se validaron siete pruebas automaticas offline y se corrigio el formato de las rutas del CSV para Windows y Linux.
+## 1. Preparar entorno y entrenar el perceptrón
 
-**Pendiente de validacion:** entrenamiento con fotografias reales, calibracion fisica de servos y pruebas completas sobre el terreno. El ajuste automatico permanece deshabilitado hasta completar la calibracion.
+Desde **`Entrega final/raspberry/`** (en PC o Raspberry con Python y dependencias instaladas):
+
+```bash
+python -m pip install -r vision_system/requirements_pycharm.txt
+python -m unittest discover -s vision_system/tests -v
+python -m vision_system.training.augment_dataset --n 120 --seed 2026
+python -m vision_system.training.collect_dataset
+python -m vision_system.training.train_perceptron --allow-synthetic
+```
+
+Las clases son **`jengibre`, `semicirculo`, `cuadrado`, `triangulo`**. El generador usa exactamente una referencia por clase y crea **480 fotografías sintéticas** a 640×480, con variaciones de rotación, escala, perspectiva, posición, fondo e iluminación. Genera además un manifiesto `dataset/origen_sintetico.json`.
+
+La opción `--allow-synthetic` permite entrenar a pesar de no haber dos sesiones reales independientes. La métrica mostrada corresponde a **los mismos datos usados para entrenar**, **no es una validación de precisión en el terreno**. En condiciones reales puede haber errores por reflectancia, distancia, perspectiva y variaciones de exposición. Si se reúnen sesiones reales independientes, ejecutar el entrenador sin `--allow-synthetic` para validación por sesiones.
+
+**No se incluye un `.joblib` entrenado en GitHub** porque puede ser incompatible entre versiones de Python/scikit-learn. Se debe generar en el equipo de ejecución y conservarlo en `vision_system/models/`.
+
+## 2. Verificar visión sin mover el brazo
+
+```bash
+python -m vision_system.test_vision --image vision_system/dataset/originales/triangulo/synt_0000.jpg --save-preview
+python -m vision_system.test_camera --list
+```
+
+La primera prueba no abre cámaras ni motores. Para las siguientes pruebas, identificar físicamente la **cámara móvil**, nunca seleccionar automáticamente un dispositivo que pudiera ser la cámara fija. Configurar el tipo y dispositivo en `vision_system/config.json`, cuyo valor inicial `camera.type="unset"` bloquea aperturas accidentales.
+
+Ajustar HSV con la imagen real y los parámetros disponibles de `hsv_tuner.py`. Para capturar datos desde la cámara móvil se dispone de `dataset_capture.py`.
+
+## 3. Calibrar el brazo antes de AJUSTAR
+
+`config.json` mantiene `adjust.enabled=false` y `jacobian_px_per_degree=null` de fábrica. Antes de habilitar el movimiento visual:
+
+1. Verificar montaje, límites físicos seguros y sentido de giro de ambos servos.
+2. Usar `python -m vision_system.training.registro_calibracion` **sin otros procesos usando UART** para medir movimientos manuales de servo frente a cambios del centroide.
+3. Calcular Jacobiano con `python -m vision_system.training.calibrate_jacobian vision_system/dataset/calibracion_brazo.csv`.
+4. Revisar el Jacobiano y los límites por observación real. Solo entonces establecer `adjust.enabled=true` y registrar la matriz medida.
+5. Probar primero con pasos de servo pequeños, posibilidad de parada `ALTO` y ruedas detenidas.
+
+**Ningún archivo de firmware ESP32, navegación autónoma o cámara fija fue modificado.**
+
+## 4. Ejecutar visión MANUAL en el rover
+
+Detener el programa original de navegación (también el servidor autónomo) porque la Raspberry solo puede compartir la UART con **un controlador a la vez**. Desde `Entrega final/raspberry/`:
+
+```bash
+python -m vision_system.run_vision --port 2223
+```
+
+Conectar la terminal existente de la laptop a la IP de Raspberry, **puerto 2223**, siguiendo los argumentos que muestre `python "Entrega final/laptop/client.py" --help`.
+
+Secuencia operativa (si cámara configurada, modelo disponible, sensores conectados y brazo calibrado):
+
+```text
+Operador mueve manualmente el rover y lo detiene frente a la figura
+AJUSTAR
+[VISION] LISTO
+CAPTURAR
+[VISION] CAPTURA_GUARDADA
+```
+
+Comandos del módulo: `AJUSTAR`, `CAPTURAR`, `CANCELAR`, `VISION_ESTADO`. La orden `CANCELAR` solicita el paro `ALTO` existente, que también detiene la tracción. `CAPTURAR` requiere `LISTO`, modelo entrenado y telemetría válida (IMU + ambos ultrasonidos). El sistema nunca debe mover las ruedas de manera autónoma para buscar un marcador.
+
+## 5. Formato del CSV de captura (21 columnas)
+
+`capture_id,timestamp,figura,clasificacion_score,centroide_x,centroide_y,area_px2,hu_1,hu_2,hu_3,hu_4,hu_5,hu_6,hu_7,imu_yaw_deg,ultrasonico_1_cm,ultrasonico_2_cm,temperatura_c,ldr_pct,estado_ajuste,imagen_path`
+
+- `temperatura_c` y `ldr_pct` **siempre vacíos con el firmware actual**, porque el comando `[STATUS]` transmite solo 9 campos y no incluye esos sensores.
+- Se conservan las 19 columnas previamente acordadas y se agregan las 2 anteriores.
+- `imagen_path` es relativa, por ejemplo `capturas/CAP_...jpg`.
+- **Si ya tienes un `resultados.csv` antiguo de 19 columnas, respáldalo y renómbralo**; el código bloquea añadir filas de 21 columnas a un archivo antiguo para evitar datos corruptos.
+- Para obtener temperatura y LDR reales será necesario un cambio **posterior y explícitamente autorizado** al firmware; este cambio no forma parte de esta entrega.
+
+## 6. Validación realizada y pendiente
+
+Se ejecutan pruebas unitarias offline de visión, servo numérico, seguridad UART, CSV y datasets. Aun con tests exitosos, todavía quedan pendientes **validación en la cámara móvil real, precisión en exterior, calibración Jacobiana en el brazo, conexión real de sensores y prueba integrada en el rover**. No presentar el modelo sintético como garantizado.
