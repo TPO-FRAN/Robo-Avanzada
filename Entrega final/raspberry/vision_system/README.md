@@ -1,5 +1,8 @@
 # Sistema de visión manual del Rover — UDEM Rover Challenge
 
+> [!NOTE]
+> **Estado en la integración final (2 dic 2026):** Este módulo conserva la implementación alternativa basada en perceptrón y servidor independiente (`UDP :2223`) con generador de dataset sintético. El motor de visión **activo por defecto** en `raspberry/main.py` y la HMI 2×2 es **[`vision_hu/`](../vision_hu/README.md)** (momentos de Hu + geometría + plantillas + telemetría `[STATUS]` de 11 campos con temperatura y LDR reales).
+
 Este módulo **no es el programa de navegación autónoma**. El rover se conduce manualmente desde la laptop hasta el marcador. Solo la **cámara móvil del brazo** detecta, clasifica y permite centrar un marcador naranja fluorescente para la fotografía y el CSV.
 
 ## Arquitectura y límites

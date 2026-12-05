@@ -1,5 +1,8 @@
 # Auditoría Técnica y Conservación de Arquitectura — `Entrega final`
 
+> [!NOTE]
+> **Contexto histórico (21 nov 2026):** Este documento registra la auditoría base de la migración `UA62 - Avance 2 → Entrega final`. Para el pinout definitivo actualizado (`Arm Elbow = GPIO 5`, `LDR = GPIO 13`, `KY-013 Temp = GPIO 12`), la trama `[STATUS]` de 11 campos, la re-sintonización Dual PID del 2 dic, la navegación autónoma `A*` con ArUco y el motor de visión `vision_hu` con HMI 2×2, consulta **[Entrega final/README.md](README.md)** y **[esp32/README.md](esp32/README.md)**.
+
 Este documento certifica los cambios de hardware/firmware realizados respecto a `UA62 - Avance 2`, la auditoría completa del IMU **GY-511 (LSM303DLHC)** y la verificación formal de conservación de la arquitectura nativa en `raspberry/` y `laptop/`.
 
 ---
